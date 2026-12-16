@@ -1,0 +1,18 @@
+{
+  "name": "TONGA MUSIC",
+  "short_name": "TONGA",
+  "description": "Reproductor de música personal",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#0b0b0f",
+  "theme_color": "#0b0b0f",
+  "orientation": "portrait",
+  "icons": [
+    {
+      "src": "icon.svg",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
