@@ -131,7 +131,7 @@
   <div id="content">
     <div class="empty" id="empty">
       Escribí un <b>artista</b> y tocá Buscar.<br>
-      <span style="font-size:12px;color:var(--mut)">TONGA MUSIC · streaming vía instancias públicas</span>
+      <span style="font-size:12px;color:var(--mut)">TONGA MUSIC · streaming vía Piped</span>
     </div>
   </div>
 
@@ -194,24 +194,18 @@ const state = {
 const $ = id => document.getElementById(id);
 const audio = $('audio');
 
-/* INSTANCIAS */
-const INSTANCES = [
-  'https://invidious.f5.si',
-  'https://yewtu.be',
-  'https://invidious.nerdvpn.de',
-  'https://inv.nadeko.net',
-  'https://invidious.privacyredirect.com',
-  'https://iv.melmac.space',
-  'https://inv.tux.pizza',
+/* ============ INSTANCIAS PIPED ============ */
+const PIPED_INSTANCES = [
+  'https://api.piped.private.coffee',
+  'https://pipedapi.kavin.rocks',
+  'https://pipedapi.reallyaweso.me',
+  'https://pipedapi.darkness.services',
+  'https://piped-api.lunar.icu',
+  'https://pipedapi.adminforge.de',
 ];
-let instIdx = 0;
+let pipedIdx = 0;
 
-let currentCandidates = [];
-let currentCandidateIdx = -1;
-let loadTimer = null;
-let currentTrack = null;
-
-async function fetchJSON(url, timeout = 9000) {
+async function fetchJSON(url, timeout = 10000) {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), timeout);
   try {
@@ -222,13 +216,13 @@ async function fetchJSON(url, timeout = 9000) {
   } catch (e) { clearTimeout(t); throw e; }
 }
 
-async function apiGet(path) {
+async function pipedGet(path) {
   let lastErr;
-  for (let i = 0; i < INSTANCES.length; i++) {
-    const base = INSTANCES[(instIdx + i) % INSTANCES.length];
+  for (let i = 0; i < PIPED_INSTANCES.length; i++) {
+    const base = PIPED_INSTANCES[(pipedIdx + i) % PIPED_INSTANCES.length];
     try {
       const data = await fetchJSON(base + path);
-      instIdx = (instIdx + i) % INSTANCES.length;
+      pipedIdx = (pipedIdx + i) % PIPED_INSTANCES.length;
       setStatus('online');
       return data;
     } catch (e) { lastErr = e; }
@@ -239,13 +233,13 @@ async function apiGet(path) {
 
 function setStatus(t) { $('statusTag').textContent = t; }
 
-/* Desbloquear audio */
+/* Desbloquear audio al primer toque */
 document.body.addEventListener('touchstart', function unlock() {
   try { audio.load(); } catch(e){}
   document.body.removeEventListener('touchstart', unlock);
 }, { once: true });
 
-/* BÚSQUEDA */
+/* ============ BÚSQUEDA ============ */
 async function doSearch() {
   const q = $('q').value.trim();
   if (!q) return;
@@ -253,15 +247,31 @@ async function doSearch() {
   renderTabs();
   $('content').innerHTML = '<div class="spinner"></div>';
   try {
+    // Piped: filter=videos para canciones, filter=channels para artistas
     const [vids, chans] = await Promise.all([
-      apiGet(`/api/v1/search?q=${encodeURIComponent(q)}&type=video`),
-      apiGet(`/api/v1/search?q=${encodeURIComponent(q)}&type=channel`).catch(() => [])
+      pipedGet(`/search?q=${encodeURIComponent(q)}&filter=videos`),
+      pipedGet(`/search?q=${encodeURIComponent(q)}&filter=channels`).catch(() => ({ items: [] }))
     ]);
-    state.results = { vids: (vids || []).slice(0, 25), chans: (chans || []).slice(0, 6) };
+    const vidItems = (vids.items || []).filter(x => x.type === 'stream' || x.url?.includes('watch')).slice(0, 25);
+    const chanItems = (chans.items || []).filter(x => x.type === 'channel').slice(0, 6);
+    state.results = { vids: vidItems, chans: chanItems };
     renderSearch();
   } catch (e) {
-    $('content').innerHTML = `<div class="empty">No se pudo buscar.<br><span style="font-size:12px">${e.message}</span><br><br>Probá de nuevo o cambiá el texto.</div>`;
+    $('content').innerHTML = `<div class="empty">No se pudo buscar.<br><span style="font-size:12px">${e.message}</span><br><br>Probá de nuevo.</div>`;
   }
+}
+
+function getVideoId(item) {
+  if (item.videoId) return item.videoId;
+  const u = item.url || '';
+  const m = u.match(/[?&]v=([^&]+)/);
+  return m ? m[1] : '';
+}
+
+function getThumb(item) {
+  if (item.thumbnail) return item.thumbnail;
+  const id = getVideoId(item);
+  return id ? `https://i.ytimg.com/vi/${id}/mqdefault.jpg` : '';
 }
 
 function renderSearch() {
@@ -274,10 +284,11 @@ function renderSearch() {
   if (chans?.length) {
     html += '<div class="sec-title">Artistas / Canales</div>';
     chans.forEach(c => {
-      html += `<div class="card" onclick="openArtist('${c.authorId}','${esc(c.author)}')">
-        <img src="${c.authorThumbnails?.[1]?.url || ''}" onerror="this.style.display='none'">
-        <div class="info"><div class="t">${esc(c.author)}</div>
-        <div class="s">${c.subCount ? fmtNum(c.subCount) + ' suscriptores' : 'Artista'}</div></div>
+      const cleanName = (c.name || c.uploaderName || '').replace(/"/g, '&quot;');
+      html += `<div class="card" onclick="openArtist('${c.url || ''}','${cleanName}')">
+        <img src="${c.thumbnail || ''}" onerror="this.style.display='none'">
+        <div class="info"><div class="t">${esc(c.name || c.uploaderName || 'Artista')}</div>
+        <div class="s">${c.subscribers ? fmtNum(c.subscribers) + ' suscriptores' : 'Artista'}</div></div>
         <button class="play">→</button>
       </div>`;
     });
@@ -290,20 +301,25 @@ function renderSearch() {
 }
 
 function cardTrack(v, i) {
-  const thumb = v.videoThumbnails?.[1]?.url || `https://i.ytimg.com/vi/${v.videoId}/mqdefault.jpg`;
+  const id = getVideoId(v);
+  const thumb = getThumb(v);
+  const dur = v.duration || 0;
   return `<div class="card" onclick="playFromResults(${i})">
     <img src="${thumb}" onerror="this.style.display='none'">
     <div class="info"><div class="t">${esc(v.title)}</div>
-    <div class="s">${esc(v.author)} · ${fmtTime(v.lengthSeconds)}</div></div>
+    <div class="s">${esc(v.uploaderName || v.uploader || '')} · ${fmtTime(dur)}</div></div>
     <button class="play">▶</button>
   </div>`;
 }
 
-async function openArtist(authorId, name) {
+async function openArtist(channelUrl, name) {
   $('content').innerHTML = `<div class="sec-title">${esc(name)}</div><div class="spinner"></div>`;
   try {
-    const data = await apiGet(`/api/v1/channels/${authorId}/videos`);
-    const list = (data.videos || []).slice(0, 40);
+    // channelUrl viene tipo /channel/UC... o /c/...
+    const path = channelUrl.replace(/^https?:\/\/[^/]+/, '');
+    const data = await pipedGet(path);
+    // Piped devuelve relatedStreams con los videos del canal
+    const list = (data.relatedStreams || []).filter(x => x.type === 'stream').slice(0, 40);
     if (!list.length) { $('content').innerHTML = `<div class="empty">Sin temas para ${esc(name)}.</div>`; return; }
     state.results = { vids: list, chans: [] };
     let html = `<div class="sec-title">${esc(name)} · ${list.length} temas</div>`;
@@ -317,34 +333,42 @@ async function openArtist(authorId, name) {
 function playFromResults(i) {
   const v = state.results.vids[i];
   if (!v) return;
+  const vId = getVideoId(v);
   state.queue = state.results.vids.map(x => ({
-    videoId: x.videoId, title: x.title, author: x.author,
-    thumb: x.videoThumbnails?.[1]?.url || `https://i.ytimg.com/vi/${x.videoId}/mqdefault.jpg`,
-    lengthSeconds: x.lengthSeconds
+    videoId: getVideoId(x),
+    title: x.title,
+    author: x.uploaderName || x.uploader || '',
+    thumb: getThumb(x),
+    lengthSeconds: x.duration || 0
   }));
   state.idx = i;
   playCurrent();
 }
 
-/* REPRODUCCIÓN */
+/* ============ REPRODUCCIÓN ============ */
+let currentCandidates = [];
+let currentCandidateIdx = -1;
+let loadTimer = null;
+let currentTrack = null;
+
 function tryNextCandidate() {
   if (loadTimer) { clearTimeout(loadTimer); loadTimer = null; }
   currentCandidateIdx++;
   if (currentCandidateIdx >= currentCandidates.length) {
     setStatus('error');
-    showPlayerError('Ninguna URL de audio funcionó. YouTube bloqueó el stream.');
+    showPlayerError('Ninguna URL de audio funcionó.');
     state.playing = false;
     updatePlayUI();
     return;
   }
   const url = currentCandidates[currentCandidateIdx];
-  console.warn('Probando candidato', currentCandidateIdx, url.slice(0, 80));
+  console.warn('Probando candidato', currentCandidateIdx, url.slice(0, 90));
   audio.src = url;
   audio.load();
 
   loadTimer = setTimeout(() => {
     tryNextCandidate();
-  }, 4000);
+  }, 5000);
 
   audio.play().then(() => {
     if (loadTimer) { clearTimeout(loadTimer); loadTimer = null; }
@@ -366,51 +390,28 @@ async function playCurrent() {
   setStatus('cargando...');
   clearPlayerError();
 
-  let data, baseUsed;
-  for (let attempt = 0; attempt < INSTANCES.length; attempt++) {
-    baseUsed = INSTANCES[(instIdx + attempt) % INSTANCES.length];
-    try {
-      data = await fetchJSON(baseUsed + `/api/v1/videos/${t.videoId}`, 12000);
-      instIdx = (instIdx + attempt) % INSTANCES.length;
-      break;
-    } catch (e) {
-      data = null;
-    }
-  }
-
-  if (!data) {
+  let data;
+  try {
+    data = await pipedGet(`/streams/${t.videoId}`);
+  } catch (e) {
     setStatus('sin datos');
-    showPlayerError('No se pudo obtener el video.');
+    showPlayerError('No se pudo obtener el video. Probá otra canción.');
     return;
   }
 
   const candidates = [];
-  const hostBase = baseUsed.replace('https://', '');
 
-  if (data.adaptiveFormats) {
-    const audioFmts = data.adaptiveFormats
-      .filter(f => (f.type || '').startsWith('audio/'))
-      .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-    audioFmts.forEach(f => {
-      if (!f.url) return;
-      let u = f.url;
-      if (u.includes(hostBase)) candidates.push(u);
-      else {
-        candidates.push(u + (u.includes('?') ? '&' : '?') + 'local=1');
-        candidates.push(u);
-      }
+  // Piped: audioStreams viene ya ordenado (m4a / opus / etc.)
+  if (data.audioStreams) {
+    data.audioStreams.forEach(s => {
+      if (s.url) candidates.push(s.url);
     });
   }
 
-  if (data.formatStreams) {
-    data.formatStreams.forEach(f => {
-      if (!f.url) return;
-      let u = f.url;
-      if (u.includes(hostBase)) candidates.push(u);
-      else {
-        candidates.push(u + (u.includes('?') ? '&' : '?') + 'local=1');
-        candidates.push(u);
-      }
+  // Fallback: videoStreams con audio
+  if (data.videoStreams) {
+    data.videoStreams.forEach(s => {
+      if (s.url && !s.videoOnly) candidates.push(s.url);
     });
   }
 
@@ -519,7 +520,7 @@ audio.addEventListener('error', () => {
   }
 });
 
-/* PLAYER UI */
+/* ============ PLAYER UI ============ */
 function updatePlayerUI(t) {
   const img = $('pImg'), fb = $('pFb');
   $('pTitle').textContent = t.title;
@@ -539,7 +540,7 @@ function updatePlayerUI(t) {
 function openPlayer() { $('player').classList.add('up'); }
 function closePlayer() { $('player').classList.remove('up'); }
 
-/* FAVS / HIST */
+/* ============ FAVS / HIST ============ */
 function addHist(t) {
   state.hist = state.hist.filter(x => x.videoId !== t.videoId);
   state.hist.unshift(t);
@@ -553,7 +554,7 @@ function setTab(tab) {
   if (tab === 'fav') renderList(state.favs, 'Sin favoritos todavía.');
   else if (tab === 'hist') renderList(state.hist, 'Sin historial todavía.');
   else {
-    if (state.results.vids) renderSearch();
+    if (state.results.vids?.length) renderSearch();
     else $('content').innerHTML = '<div class="empty">Escribí un <b>artista</b> y tocá Buscar.</div>';
   }
 }
@@ -588,7 +589,7 @@ function playFromList(i) {
   playCurrent();
 }
 
-/* UTILS */
+/* ============ UTILS ============ */
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
@@ -616,4 +617,4 @@ if ('mediaSession' in navigator) {
 }
 </script>
 </body>
-  </html>
+</html>
