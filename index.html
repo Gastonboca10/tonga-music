@@ -327,35 +327,89 @@ async function playCurrent() {
   if (!t) return;
   updatePlayerUI(t);
   setStatus('cargando...');
-  try {
-    const data = await apiGet(`/api/v1/videos/${t.videoId}`);
-    let url = null;
-    if (data.adaptiveFormats) {
-      const audioFmts = data.adaptiveFormats.filter(f => (f.type || '').startsWith('audio'));
-      audioFmts.sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-      url = audioFmts[0]?.url;
-    }
-    if (!url && data.formatStreams) {
-      url = data.formatStreams[0]?.url;
-    }
-    if (!url) throw new Error('sin stream');
 
-    // PROXY LOCAL para evitar bloqueo 403 de YouTube
-    if (!url.includes('local=')) {
-      url += (url.includes('?') ? '&' : '?') + 'local=1';
+  let data, baseUsed;
+  for (let attempt = 0; attempt < INSTANCES.length; attempt++) {
+    baseUsed = INSTANCES[(instIdx + attempt) % INSTANCES.length];
+    try {
+      data = await fetchJSON(baseUsed + `/api/v1/videos/${t.videoId}`, 12000);
+      instIdx = (instIdx + attempt) % INSTANCES.length;
+      break;
+    } catch (e) {
+      data = null;
     }
-
-    audio.src = url;
-    audio.load();
-    await audio.play();
-    state.playing = true;
-    updatePlayUI();
-    setStatus('reproduciendo');
-    addHist(t);
-  } catch (e) {
-    setStatus('error');
-    setTimeout(() => { if (state.queue.length > 1) nextTrack(); }, 1200);
   }
+
+  if (!data) {
+    setStatus('sin datos');
+    showPlayerError('No se pudo obtener el video. Probá otra canción.');
+    return;
+  }
+
+  const candidates = [];
+  if (data.adaptiveFormats) {
+    const audioFmts = data.adaptiveFormats
+      .filter(f => (f.type || '').startsWith('audio/'))
+      .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+    audioFmts.forEach(f => { if (f.url) candidates.push(f.url); });
+  }
+  if (data.formatStreams) {
+    data.formatStreams.forEach(f => { if (f.url) candidates.push(f.url); });
+  }
+  const uniqueUrls = [...new Set(candidates)];
+
+  if (!uniqueUrls.length) {
+    setStatus('sin stream');
+    showPlayerError('Este video no tiene audio disponible.');
+    return;
+  }
+
+  let ok = false;
+  for (const rawUrl of uniqueUrls) {
+    try {
+      let url = rawUrl;
+      const hostBase = baseUsed.replace('https://', '');
+      if (!url.includes(hostBase)) {
+        url += (url.includes('?') ? '&' : '?') + 'local=1';
+      }
+      audio.src = url;
+      audio.load();
+      await audio.play();
+      state.playing = true;
+      updatePlayUI();
+      setStatus('reproduciendo');
+      addHist(t);
+      clearPlayerError();
+      ok = true;
+      break;
+    } catch (e) {
+      console.warn('Falló URL candidata:', rawUrl, e);
+      continue;
+    }
+  }
+
+  if (!ok) {
+    setStatus('error');
+    showPlayerError('No se pudo reproducir. YouTube bloqueó este tema o la instancia está caída.');
+    setTimeout(() => { if (state.queue.length > 1) nextTrack(); }, 1500);
+  }
+}
+
+function showPlayerError(msg) {
+  let el = $('playerError');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'playerError';
+    el.style.cssText = 'position:absolute;left:16px;right:16px;bottom:130px;background:#3a1a1a;color:#ff8a8a;padding:10px 12px;border-radius:10px;font-size:12px;z-index:60;text-align:center;';
+    $('app').appendChild(el);
+  }
+  el.textContent = msg;
+  el.style.display = 'block';
+}
+
+function clearPlayerError() {
+  const el = $('playerError');
+  if (el) el.style.display = 'none';
 }
 
 function togglePlay() {
@@ -519,4 +573,4 @@ if ('mediaSession' in navigator) {
 }
 </script>
 </body>
-      </html>
+  </html>
