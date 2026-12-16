@@ -131,7 +131,7 @@
   <div id="content">
     <div class="empty" id="empty">
       Escribí un <b>artista</b> y tocá Buscar.<br>
-      <span style="font-size:12px;color:var(--mut)">TONGA MUSIC · streaming vía Piped</span>
+      <span style="font-size:12px;color:var(--mut)">TONGA MUSIC · streaming con proxy CORS</span>
     </div>
   </div>
 
@@ -194,18 +194,31 @@ const state = {
 const $ = id => document.getElementById(id);
 const audio = $('audio');
 
-/* ============ INSTANCIAS PIPED ============ */
+/* ============ INSTANCIAS Y PROXIES ============ */
 const PIPED_INSTANCES = [
   'https://api.piped.private.coffee',
   'https://pipedapi.kavin.rocks',
   'https://pipedapi.reallyaweso.me',
   'https://pipedapi.darkness.services',
   'https://piped-api.lunar.icu',
-  'https://pipedapi.adminforge.de',
 ];
-let pipedIdx = 0;
 
-async function fetchJSON(url, timeout = 10000) {
+const INVIDIOUS_INSTANCES = [
+  'https://invidious.f5.si',
+  'https://yewtu.be',
+  'https://invidious.nerdvpn.de',
+];
+
+// Proxies CORS públicos para cuando el navegador bloquea la petición directa
+const CORS_PROXIES = [
+  'https://api.allorigins.win/raw?url=',
+  'https://corsproxy.io/?',
+];
+
+let pipedIdx = 0;
+let invIdx = 0;
+
+async function fetchJSONDirect(url, timeout = 9000) {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), timeout);
   try {
@@ -216,24 +229,73 @@ async function fetchJSON(url, timeout = 10000) {
   } catch (e) { clearTimeout(t); throw e; }
 }
 
-async function pipedGet(path) {
-  let lastErr;
-  for (let i = 0; i < PIPED_INSTANCES.length; i++) {
-    const base = PIPED_INSTANCES[(pipedIdx + i) % PIPED_INSTANCES.length];
+async function fetchJSONWithProxy(url, timeout = 12000) {
+  // 1) Directo
+  try {
+    return await fetchJSONDirect(url, timeout);
+  } catch (e) { /* sigue con proxies */ }
+
+  // 2) Proxies CORS
+  for (const px of CORS_PROXIES) {
     try {
-      const data = await fetchJSON(base + path);
-      pipedIdx = (pipedIdx + i) % PIPED_INSTANCES.length;
-      setStatus('online');
-      return data;
-    } catch (e) { lastErr = e; }
+      const proxied = px + encodeURIComponent(url);
+      return await fetchJSONDirect(proxied, timeout);
+    } catch (e) { /* siguiente proxy */ }
+  }
+  throw new Error('todas las rutas fallaron');
+}
+
+/* Intenta primero Piped, luego Invidious, con y sin proxy */
+async function apiGet(path, preferPiped = true) {
+  const errors = [];
+
+  if (preferPiped) {
+    for (let i = 0; i < PIPED_INSTANCES.length; i++) {
+      const base = PIPED_INSTANCES[(pipedIdx + i) % PIPED_INSTANCES.length];
+      try {
+        const d = await fetchJSONWithProxy(base + path, 12000);
+        pipedIdx = (pipedIdx + i) % PIPED_INSTANCES.length;
+        setStatus('Piped ✓');
+        return { data: d, source: 'piped', base };
+      } catch (e) { errors.push('piped ' + base + ': ' + e.message); }
+    }
+    for (let i = 0; i < INVIDIOUS_INSTANCES.length; i++) {
+      const base = INVIDIOUS_INSTANCES[(invIdx + i) % INVIDIOUS_INSTANCES.length];
+      try {
+        const d = await fetchJSONWithProxy(base + path, 12000);
+        invIdx = (invIdx + i) % INVIDIOUS_INSTANCES.length;
+        setStatus('Inv ✓');
+        return { data: d, source: 'invidious', base };
+      } catch (e) { errors.push('inv ' + base + ': ' + e.message); }
+    }
+  } else {
+    // Preferir Invidious
+    for (let i = 0; i < INVIDIOUS_INSTANCES.length; i++) {
+      const base = INVIDIOUS_INSTANCES[(invIdx + i) % INVIDIOUS_INSTANCES.length];
+      try {
+        const d = await fetchJSONWithProxy(base + path, 12000);
+        invIdx = (invIdx + i) % INVIDIOUS_INSTANCES.length;
+        setStatus('Inv ✓');
+        return { data: d, source: 'invidious', base };
+      } catch (e) { errors.push('inv ' + base + ': ' + e.message); }
+    }
+    for (let i = 0; i < PIPED_INSTANCES.length; i++) {
+      const base = PIPED_INSTANCES[(pipedIdx + i) % PIPED_INSTANCES.length];
+      try {
+        const d = await fetchJSONWithProxy(base + path, 12000);
+        pipedIdx = (pipedIdx + i) % PIPED_INSTANCES.length;
+        setStatus('Piped ✓');
+        return { data: d, source: 'piped', base };
+      } catch (e) { errors.push('piped ' + base + ': ' + e.message); }
+    }
   }
   setStatus('sin conexión');
-  throw lastErr || new Error('todas las instancias fallaron');
+  throw new Error('todas las fuentes fallaron: ' + errors.join(' | '));
 }
 
 function setStatus(t) { $('statusTag').textContent = t; }
 
-/* Desbloquear audio al primer toque */
+/* Desbloquear audio */
 document.body.addEventListener('touchstart', function unlock() {
   try { audio.load(); } catch(e){}
   document.body.removeEventListener('touchstart', unlock);
@@ -246,19 +308,41 @@ async function doSearch() {
   state.tab = 'search';
   renderTabs();
   $('content').innerHTML = '<div class="spinner"></div>';
+
+  // Intentar primero Piped, luego Invidious
+  let vidItems = [], chanItems = [];
+
   try {
-    // Piped: filter=videos para canciones, filter=channels para artistas
-    const [vids, chans] = await Promise.all([
-      pipedGet(`/search?q=${encodeURIComponent(q)}&filter=videos`),
-      pipedGet(`/search?q=${encodeURIComponent(q)}&filter=channels`).catch(() => ({ items: [] }))
-    ]);
-    const vidItems = (vids.items || []).filter(x => x.type === 'stream' || x.url?.includes('watch')).slice(0, 25);
-    const chanItems = (chans.items || []).filter(x => x.type === 'channel').slice(0, 6);
-    state.results = { vids: vidItems, chans: chanItems };
-    renderSearch();
+    const v = await apiGet(`/search?q=${encodeURIComponent(q)}&filter=videos`, true);
+    vidItems = (v.data.items || []).filter(x => x.type === 'stream' || x.url?.includes('watch')).slice(0, 25);
+    try {
+      const c = await apiGet(`/search?q=${encodeURIComponent(q)}&filter=channels`, true);
+      chanItems = (c.data.items || []).filter(x => x.type === 'channel').slice(0, 6);
+    } catch (e) {}
   } catch (e) {
-    $('content').innerHTML = `<div class="empty">No se pudo buscar.<br><span style="font-size:12px">${e.message}</span><br><br>Probá de nuevo.</div>`;
+    // Fallback a Invidious
+    try {
+      const v = await apiGet(`/api/v1/search?q=${encodeURIComponent(q)}&type=video`, false);
+      vidItems = (Array.isArray(v.data) ? v.data : []).slice(0, 25).map(x => ({
+        title: x.title, videoId: x.videoId, uploaderName: x.author,
+        thumbnail: x.videoThumbnails?.[1]?.url || `https://i.ytimg.com/vi/${x.videoId}/mqdefault.jpg`,
+        duration: x.lengthSeconds
+      }));
+      try {
+        const c = await apiGet(`/api/v1/search?q=${encodeURIComponent(q)}&type=channel`, false);
+        chanItems = (Array.isArray(c.data) ? c.data : []).slice(0, 6).map(x => ({
+          name: x.author, thumbnail: x.authorThumbnails?.[1]?.url,
+          subscribers: x.subCount, url: `/channel/${x.authorId}`
+        }));
+      } catch (e2) {}
+    } catch (e2) {
+      $('content').innerHTML = `<div class="empty">No se pudo buscar.<br><span style="font-size:12px">${e2.message}</span></div>`;
+      return;
+    }
   }
+
+  state.results = { vids: vidItems, chans: chanItems };
+  renderSearch();
 }
 
 function getVideoId(item) {
@@ -315,11 +399,9 @@ function cardTrack(v, i) {
 async function openArtist(channelUrl, name) {
   $('content').innerHTML = `<div class="sec-title">${esc(name)}</div><div class="spinner"></div>`;
   try {
-    // channelUrl viene tipo /channel/UC... o /c/...
     const path = channelUrl.replace(/^https?:\/\/[^/]+/, '');
-    const data = await pipedGet(path);
-    // Piped devuelve relatedStreams con los videos del canal
-    const list = (data.relatedStreams || []).filter(x => x.type === 'stream').slice(0, 40);
+    const r = await apiGet(path, true);
+    const list = (r.data.relatedStreams || []).filter(x => x.type === 'stream').slice(0, 40);
     if (!list.length) { $('content').innerHTML = `<div class="empty">Sin temas para ${esc(name)}.</div>`; return; }
     state.results = { vids: list, chans: [] };
     let html = `<div class="sec-title">${esc(name)} · ${list.length} temas</div>`;
@@ -333,7 +415,6 @@ async function openArtist(channelUrl, name) {
 function playFromResults(i) {
   const v = state.results.vids[i];
   if (!v) return;
-  const vId = getVideoId(v);
   state.queue = state.results.vids.map(x => ({
     videoId: getVideoId(x),
     title: x.title,
@@ -390,29 +471,44 @@ async function playCurrent() {
   setStatus('cargando...');
   clearPlayerError();
 
-  let data;
-  try {
-    data = await pipedGet(`/streams/${t.videoId}`);
-  } catch (e) {
-    setStatus('sin datos');
-    showPlayerError('No se pudo obtener el video. Probá otra canción.');
-    return;
-  }
-
   const candidates = [];
 
-  // Piped: audioStreams viene ya ordenado (m4a / opus / etc.)
-  if (data.audioStreams) {
-    data.audioStreams.forEach(s => {
-      if (s.url) candidates.push(s.url);
-    });
-  }
-
-  // Fallback: videoStreams con audio
-  if (data.videoStreams) {
-    data.videoStreams.forEach(s => {
-      if (s.url && !s.videoOnly) candidates.push(s.url);
-    });
+  // 1) Intentar Piped
+  try {
+    const r = await apiGet(`/streams/${t.videoId}`, true);
+    if (r.source === 'piped' && r.data.audioStreams) {
+      r.data.audioStreams.forEach(s => { if (s.url) candidates.push(s.url); });
+    }
+    if (r.source === 'piped' && r.data.videoStreams) {
+      r.data.videoStreams.forEach(s => { if (s.url && !s.videoOnly) candidates.push(s.url); });
+    }
+    if (r.source === 'invidious' && r.data.adaptiveFormats) {
+      r.data.adaptiveFormats
+        .filter(f => (f.type || '').startsWith('audio/'))
+        .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))
+        .forEach(f => { if (f.url) candidates.push(f.url); });
+    }
+    if (r.source === 'invidious' && r.data.formatStreams) {
+      r.data.formatStreams.forEach(f => { if (f.url) candidates.push(f.url); });
+    }
+  } catch (e) {
+    console.warn('Piped falló para stream, intentando Invidious...', e.message);
+    try {
+      const r = await apiGet(`/api/v1/videos/${t.videoId}`, false);
+      if (r.data.adaptiveFormats) {
+        r.data.adaptiveFormats
+          .filter(f => (f.type || '').startsWith('audio/'))
+          .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))
+          .forEach(f => { if (f.url) candidates.push(f.url); });
+      }
+      if (r.data.formatStreams) {
+        r.data.formatStreams.forEach(f => { if (f.url) candidates.push(f.url); });
+      }
+    } catch (e2) {
+      setStatus('sin datos');
+      showPlayerError('No se pudo obtener el video. Probá otra canción.');
+      return;
+    }
   }
 
   currentCandidates = [...new Set(candidates)];
@@ -617,4 +713,4 @@ if ('mediaSession' in navigator) {
 }
 </script>
 </body>
-</html>
+  </html>
