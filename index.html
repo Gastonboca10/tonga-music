@@ -8,7 +8,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>TONGA MUSIC</title>
-<link rel="manifest" href="data:application/manifest+json,{%22name%22:%22TONGA%20MUSIC%22,%22short_name%22:%22TONGA%22,%22start_url%22:%22.%22,%22display%22:%22standalone%22,%22background_color%22:%22%230b0b0f%22,%22theme_color%22:%22%230b0b0f%22,%22orientation%22:%22portrait%22,%22icons%22:[{%22src%22:%22data:image/svg+xml;utf8,%3Csvg%20xmlns%3D%27http%3A//www.w3.org/2000/svg%27%20viewBox%3D%270%200%20512%20512%27%3E%3Crect%20width%3D%27512%27%20height%3D%27512%27%20rx%3D%2796%27%20fill%3D%27%230b0b0f%27/%3E%3Ctext%20x%3D%2750%25%27%20y%3D%2758%25%27%20font-family%3D%27Arial%20Black%2CArial%27%20font-size%3D%27180%27%20font-weight%3D%27900%27%20fill%3D%27%23ff2d55%27%20text-anchor%3D%27middle%27%3ET%3C/text%3E%3Ctext%20x%3D%2750%25%27%20y%3D%2785%25%27%20font-family%3D%27Arial%27%20font-size%3D%2750%27%20fill%3D%27%23ffffff%27%20text-anchor%3D%27middle%27%3ETONGA%3C/text%3E%3C/svg%3E%22,%22sizes%22:%22512x512%22,%22type%22:%22image/svg+xml%22,%22purpose%22:%22any%20maskable%22}]}">
+<link rel="manifest" href="manifest.json">
 <style>
   :root{
     --bg:#0b0b0f; --bg2:#14141c; --card:#1b1b26; --card2:#22222f;
@@ -65,7 +65,6 @@
     border-radius:50%;animation:sp .8s linear infinite;margin:30px auto}
   @keyframes sp{to{transform:rotate(360deg)}}
 
-  /* PLAYER */
   #player{position:absolute;left:0;right:0;bottom:0;background:linear-gradient(180deg,rgba(20,20,28,.96),#0b0b0f);
     border-top:1px solid var(--line);backdrop-filter:blur(20px);padding:10px 14px 16px;
     transform:translateY(110%);transition:transform .35s cubic-bezier(.2,.8,.2,1);z-index:50}
@@ -93,7 +92,6 @@
     box-shadow:0 4px 16px rgba(255,45,85,.45)}
   .ctrls button.off{color:var(--mut)}
 
-  /* MINI */
   #mini{position:absolute;left:8px;right:8px;bottom:8px;background:var(--card);border:1px solid var(--line);
     border-radius:14px;padding:8px 10px;display:none;align-items:center;gap:10px;z-index:40;
     box-shadow:0 4px 20px rgba(0,0,0,.5);cursor:pointer}
@@ -137,7 +135,6 @@
     </div>
   </div>
 
-  <!-- MINI PLAYER -->
   <div id="mini" onclick="openPlayer()">
     <img id="miniImg" class="hidden" src="" alt="">
     <div class="thumb-fb hidden" id="miniFb">T</div>
@@ -151,7 +148,6 @@
     </div>
   </div>
 
-  <!-- FULL PLAYER -->
   <div id="player">
     <div class="row1">
       <img id="pImg" class="hidden" src="" alt="">
@@ -183,35 +179,34 @@
 <audio id="audio" preload="none"></audio>
 
 <script>
-/* ============ ESTADO ============ */
 const state = {
   tab: 'search',
   queue: [],
   idx: -1,
   playing: false,
   shuffle: false,
-  repeat: 0, // 0 off, 1 all, 2 one
+  repeat: 0,
   favs: JSON.parse(localStorage.getItem('tonga_favs') || '[]'),
   hist: JSON.parse(localStorage.getItem('tonga_hist') || '[]'),
-  results: [],
+  results: {},
 };
 
 const $ = id => document.getElementById(id);
 const audio = $('audio');
 
-/* ============ INSTANCIAS PÚBLICAS (se rotan) ============ */
+/* INSTANCIAS (f5.si primero porque soporta proxy local) */
 const INSTANCES = [
-  'https://inv.nadeko.net',
-  'https://invidious.nerdvpn.de',
-  'https://iv.melmac.space',
-  'https://invidious.privacyredirect.com',
-  'https://yewtu.be',
-  'https://inv.tux.pizza',
   'https://invidious.f5.si',
+  'https://yewtu.be',
+  'https://invidious.nerdvpn.de',
+  'https://inv.nadeko.net',
+  'https://invidious.privacyredirect.com',
+  'https://iv.melmac.space',
+  'https://inv.tux.pizza',
 ];
 let instIdx = 0;
 
-async function fetchJSON(url, timeout = 8000) {
+async function fetchJSON(url, timeout = 9000) {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), timeout);
   try {
@@ -239,7 +234,13 @@ async function apiGet(path) {
 
 function setStatus(t) { $('statusTag').textContent = t; }
 
-/* ============ BÚSQUEDA ============ */
+/* Desbloquear audio al primer toque */
+document.body.addEventListener('touchstart', function unlock() {
+  try { audio.load(); } catch(e){}
+  document.body.removeEventListener('touchstart', unlock);
+}, { once: true });
+
+/* BÚSQUEDA */
 async function doSearch() {
   const q = $('q').value.trim();
   if (!q) return;
@@ -247,7 +248,6 @@ async function doSearch() {
   renderTabs();
   $('content').innerHTML = '<div class="spinner"></div>';
   try {
-    // search type=video (canciones) + type=channel (artistas)
     const [vids, chans] = await Promise.all([
       apiGet(`/api/v1/search?q=${encodeURIComponent(q)}&type=video`),
       apiGet(`/api/v1/search?q=${encodeURIComponent(q)}&type=channel`).catch(() => [])
@@ -261,12 +261,12 @@ async function doSearch() {
 
 function renderSearch() {
   const { vids, chans } = state.results;
-  if (!vids.length && !chans.length) {
+  if (!vids?.length && !chans?.length) {
     $('content').innerHTML = '<div class="empty">Sin resultados.</div>';
     return;
   }
   let html = '';
-  if (chans.length) {
+  if (chans?.length) {
     html += '<div class="sec-title">Artistas / Canales</div>';
     chans.forEach(c => {
       html += `<div class="card" onclick="openArtist('${c.authorId}','${esc(c.author)}')">
@@ -277,11 +277,9 @@ function renderSearch() {
       </div>`;
     });
   }
-  if (vids.length) {
+  if (vids?.length) {
     html += '<div class="sec-title">Canciones</div>';
-    vids.forEach((v, i) => {
-      html += cardTrack(v, i);
-    });
+    vids.forEach((v, i) => { html += cardTrack(v, i); });
   }
   $('content').innerHTML = html;
 }
@@ -323,17 +321,15 @@ function playFromResults(i) {
   playCurrent();
 }
 
-/* ============ REPRODUCCIÓN ============ */
+/* REPRODUCCIÓN */
 async function playCurrent() {
   const t = state.queue[state.idx];
   if (!t) return;
   updatePlayerUI(t);
-  $('statusTag').textContent = 'cargando...';
+  setStatus('cargando...');
   try {
-    // Obtener stream de audio
     const data = await apiGet(`/api/v1/videos/${t.videoId}`);
     let url = null;
-    // Preferir audio-only
     if (data.adaptiveFormats) {
       const audioFmts = data.adaptiveFormats.filter(f => (f.type || '').startsWith('audio'));
       audioFmts.sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
@@ -343,7 +339,14 @@ async function playCurrent() {
       url = data.formatStreams[0]?.url;
     }
     if (!url) throw new Error('sin stream');
+
+    // PROXY LOCAL para evitar bloqueo 403 de YouTube
+    if (!url.includes('local=')) {
+      url += (url.includes('?') ? '&' : '?') + 'local=1';
+    }
+
     audio.src = url;
+    audio.load();
     await audio.play();
     state.playing = true;
     updatePlayUI();
@@ -351,14 +354,13 @@ async function playCurrent() {
     addHist(t);
   } catch (e) {
     setStatus('error');
-    // saltar automáticamente si falla
-    setTimeout(() => { if (state.queue.length > 1) nextTrack(); }, 800);
+    setTimeout(() => { if (state.queue.length > 1) nextTrack(); }, 1200);
   }
 }
 
 function togglePlay() {
   if (!audio.src) return;
-  if (audio.paused) { audio.play(); state.playing = true; }
+  if (audio.paused) { audio.play().catch(()=>{}); state.playing = true; }
   else { audio.pause(); state.playing = false; }
   updatePlayUI();
 }
@@ -371,11 +373,8 @@ function updatePlayUI() {
 
 function nextTrack() {
   if (!state.queue.length) return;
-  if (state.shuffle) {
-    state.idx = Math.floor(Math.random() * state.queue.length);
-  } else {
-    state.idx = (state.idx + 1) % state.queue.length;
-  }
+  if (state.shuffle) state.idx = Math.floor(Math.random() * state.queue.length);
+  else state.idx = (state.idx + 1) % state.queue.length;
   playCurrent();
 }
 
@@ -420,10 +419,10 @@ audio.addEventListener('ended', () => {
 
 audio.addEventListener('error', () => {
   setStatus('error');
-  setTimeout(() => { if (state.queue.length > 1) nextTrack(); }, 800);
+  setTimeout(() => { if (state.queue.length > 1) nextTrack(); }, 1200);
 });
 
-/* ============ UI PLAYER ============ */
+/* PLAYER UI */
 function updatePlayerUI(t) {
   const img = $('pImg'), fb = $('pFb');
   $('pTitle').textContent = t.title;
@@ -443,19 +442,12 @@ function updatePlayerUI(t) {
 function openPlayer() { $('player').classList.add('up'); }
 function closePlayer() { $('player').classList.remove('up'); }
 
-/* ============ FAVORITOS E HISTORIAL ============ */
+/* FAVS / HIST */
 function addHist(t) {
   state.hist = state.hist.filter(x => x.videoId !== t.videoId);
   state.hist.unshift(t);
   state.hist = state.hist.slice(0, 50);
   localStorage.setItem('tonga_hist', JSON.stringify(state.hist));
-}
-
-function toggleFav(t) {
-  const i = state.favs.findIndex(x => x.videoId === t.videoId);
-  if (i >= 0) state.favs.splice(i, 1);
-  else state.favs.unshift(t);
-  localStorage.setItem('tonga_favs', JSON.stringify(state.favs));
 }
 
 function setTab(tab) {
@@ -499,7 +491,7 @@ function playFromList(i) {
   playCurrent();
 }
 
-/* ============ UTILS ============ */
+/* UTILS */
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
@@ -516,26 +508,15 @@ function fmtNum(n) {
   return String(n);
 }
 
-/* ============ INIT ============ */
 renderTabs();
 $('statusTag').textContent = 'listo';
 
-/* Soporte teclado multimedia */
 if ('mediaSession' in navigator) {
   navigator.mediaSession.setActionHandler('play', togglePlay);
   navigator.mediaSession.setActionHandler('pause', togglePlay);
   navigator.mediaSession.setActionHandler('nexttrack', nextTrack);
   navigator.mediaSession.setActionHandler('previoustrack', prevTrack);
 }
-
-/* PWA service worker mínimo (para que el APK la detecte como instalable) */
-if ('serviceWorker' in navigator) {
-  const sw = `self.addEventListener('install',e=>self.skipWaiting());self.addEventListener('activate',e=>self.clients.claim());self.addEventListener('fetch',e=>{e.respondWith(fetch(e.request).catch(()=>caches.match(e.request)))});`;
-  try {
-    const blob = new Blob([sw], { type: 'application/javascript' });
-    navigator.serviceWorker.register(URL.createObjectURL(blob)).catch(() => {});
-  } catch (e) {}
-}
 </script>
 </body>
-</html>
+      </html>
