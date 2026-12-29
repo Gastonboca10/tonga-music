@@ -48,7 +48,7 @@
     border-top:1px solid var(--line);backdrop-filter:blur(20px);padding:10px 14px 16px;
     transform:translateY(110%);transition:transform .35s cubic-bezier(.2,.8,.2,1);z-index:50}
   #player.up{transform:translateY(0)}
-  #player .row1{display:flex;gap:10px;align-items:center;margin-bottom:8px}
+  #player .row1{display:flex;gap:10px;align-items:center;margin-bottom:8px;touch-action:pan-y;user-select:none}
   #player .row1 img{width:46px;height:46px;border-radius:8px;object-fit:cover;background:var(--card2)}
   #player .row1 .meta{flex:1;min-width:0}
   #player .row1 .meta .t{font-size:14px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -63,7 +63,7 @@
   .ctrls button.big{background:var(--acc);color:#fff;width:52px;height:52px;font-size:20px}
   .ctrls button.off{color:var(--mut)}
   #mini{position:absolute;left:8px;right:8px;bottom:8px;background:var(--card);border:1px solid var(--line);
-    border-radius:14px;padding:8px 10px;display:none;align-items:center;gap:10px;z-index:40;cursor:pointer}
+    border-radius:14px;padding:8px 10px;display:none;align-items:center;gap:10px;z-index:40;cursor:pointer;touch-action:pan-y}
   #mini.show{display:flex}
   #mini img{width:40px;height:40px;border-radius:8px;object-fit:cover;background:var(--card2)}
   #mini .info{flex:1;min-width:0}
@@ -106,7 +106,7 @@
   </div>
 
   <div id="player">
-    <div class="row1">
+    <div class="row1" id="playerSwipeArea">
       <img id="pImg" src="">
       <div class="meta"><div class="t" id="pTitle">—</div><div class="s" id="pArtist">—</div></div>
       <button class="icon" onclick="closePlayer()">▾</button>
@@ -137,7 +137,8 @@ const state = {
   tab:'search', queue:[], idx:-1, playing:false, shuffle:false, repeat:0,
   favs: JSON.parse(localStorage.getItem('tonga_favs')||'[]'),
   hist: JSON.parse(localStorage.getItem('tonga_hist')||'[]'),
-  results:[], currentTrack:null, skipLock:false
+  results:[], currentTrack:null, skipLock:false,
+  radioLoading:false, radioLastId:null, radioPromise:null
 };
 
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
@@ -157,15 +158,9 @@ function getList(){
   if(state.tab==='hist') return state.hist;
   return state.results;
 }
-function isFav(videoId){
-  return state.favs.some(x=>x.videoId===videoId);
-}
-function saveFavs(){
-  localStorage.setItem('tonga_favs', JSON.stringify(state.favs));
-}
-function saveHist(){
-  localStorage.setItem('tonga_hist', JSON.stringify(state.hist));
-}
+function isFav(videoId){ return state.favs.some(x=>x.videoId===videoId); }
+function saveFavs(){ localStorage.setItem('tonga_favs', JSON.stringify(state.favs)); }
+function saveHist(){ localStorage.setItem('tonga_hist', JSON.stringify(state.hist)); }
 
 function toggleFav(i, ev){
   if(ev) ev.stopPropagation();
@@ -323,6 +318,83 @@ function getTrackDuration(){
   return 0;
 }
 
+// ===== RADIO AUTOMÁTICA ESTILO SPOTIFY =====
+function buildRadioQueries(t){
+  const qs = [];
+  const artist = (t.artist || '').replace(/oficial|official|topic|canal/ig,'').trim();
+  const title = (t.title || '').replace(/\(.*?\)|\[.*?\]|official|video|lyrics|letra|en vivo|remix/ig,' ').trim();
+
+  if(artist && artist.toLowerCase() !== 'soundcloud' && artist.length > 2){
+    qs.push(artist + ' mix');
+    qs.push(artist);
+  }
+
+  const words = title
+    .split(/[\s\-\|,.\/x]+/)
+    .map(w=>w.trim())
+    .filter(w => w.length > 3 && !/^\d+$/.test(w));
+
+  if(words.length){
+    qs.push(words.slice(0, 3).join(' '));
+    if(words.length > 1) qs.push(words.slice(0, 2).join(' '));
+  }
+
+  return [...new Set(qs)].filter(Boolean);
+}
+
+function ensureRadioQueue(baseTrack){
+  const t = baseTrack || state.currentTrack;
+  if(!t) return Promise.resolve();
+  if(state.radioPromise) return state.radioPromise;
+  if(state.radioLastId === t.videoId) return Promise.resolve();
+
+  state.radioLoading = true;
+  state.radioLastId = t.videoId;
+  setStatus('radio automática...');
+
+  state.radioPromise = (async () => {
+    try{
+      const queries = buildRadioQueries(t);
+      const existingIds = new Set(state.queue.map(x=>x.videoId));
+      existingIds.add(t.videoId);
+
+      let added = 0;
+
+      for(const q of queries){
+        if(added >= 8) break;
+        try{
+          const r = await fetch(`${API}/search?q=${encodeURIComponent(q)}&limit=15`);
+          if(!r.ok) continue;
+          const d = await r.json();
+          const items = (d.items || []).map(x=>({
+            id:x.videoId, videoId:x.videoId, title:x.title, artist:x.author,
+            thumb:x.thumb, duration:Number(x.duration)||0
+          }));
+
+          for(const it of items){
+            if(added >= 8) break;
+            if(!it.videoId || existingIds.has(it.videoId)) continue;
+            existingIds.add(it.videoId);
+            state.queue.push(it);
+            added++;
+          }
+        }catch(e){}
+      }
+
+      if(added > 0){
+        setStatus('radio +' + added + ' temas');
+      }else{
+        setStatus('reproduciendo');
+      }
+    }finally{
+      state.radioLoading = false;
+      state.radioPromise = null;
+    }
+  })();
+
+  return state.radioPromise;
+}
+
 function playCurrent(){
   const t = state.queue[state.idx];
   if(!t) return;
@@ -332,12 +404,17 @@ function playCurrent(){
   $('dur').textContent = fmtTime(t.duration || 0);
   $('seek').value = 0;
   setStatus('cargando audio...');
+
   audio.src = `${API}/stream?video_id=${encodeURIComponent(t.videoId)}`;
   audio.load();
   audio.play().then(()=>{
     state.playing = true; updatePlayUI(); setStatus('reproduciendo');
     addHist(t);
     openPlayer();
+
+    if(state.idx >= state.queue.length - 2){
+      ensureRadioQueue(t);
+    }
   }).catch((err)=>{
     if(err && err.name === 'NotAllowedError'){
       setStatus('tocá ▶');
@@ -355,12 +432,11 @@ function autoSkip(msg){
   setTimeout(()=>{
     state.skipLock = false;
     if(state.queue.length > 1) nextTrack();
-    else if(state.favs.length > 1){
-      state.queue = state.favs.slice();
-      state.idx = Math.floor(Math.random()*state.queue.length);
-      playCurrent();
-    }else{
-      state.playing = false; updatePlayUI();
+    else {
+      ensureRadioQueue(state.currentTrack).then(()=>{
+        if(state.queue.length > 1) nextTrack();
+        else { state.playing = false; updatePlayUI(); }
+      });
     }
   }, 1200);
 }
@@ -378,16 +454,40 @@ function updatePlayUI(){
 
 function nextTrack(){
   if(!state.queue.length) return;
-  if(state.shuffle){
-    if(state.queue.length > 1){
-      let n = state.idx;
-      while(n === state.idx) n = Math.floor(Math.random()*state.queue.length);
-      state.idx = n;
-    }else state.idx = 0;
-  }else{
-    state.idx = (state.idx + 1) % state.queue.length;
+
+  if(state.shuffle && state.queue.length > 1){
+    let n = state.idx;
+    while(n === state.idx) n = Math.floor(Math.random()*state.queue.length);
+    state.idx = n;
+    playCurrent();
+    return;
   }
-  playCurrent();
+
+  if(state.idx < state.queue.length - 1){
+    state.idx++;
+    playCurrent();
+    return;
+  }
+
+  // Si ya está en el último tema, trae más de la radio y sigue
+  setStatus('buscando más parecidos...');
+  ensureRadioQueue(state.currentTrack).then(()=>{
+    if(state.idx < state.queue.length - 1){
+      state.idx++;
+      playCurrent();
+    }else if(state.results.length > 1){
+      state.queue = state.results.slice();
+      state.idx = Math.floor(Math.random()*state.queue.length);
+      playCurrent();
+    }else if(state.favs.length > 1){
+      state.queue = state.favs.slice();
+      state.idx = Math.floor(Math.random()*state.queue.length);
+      playCurrent();
+    }else{
+      state.idx = 0;
+      playCurrent();
+    }
+  });
 }
 
 function prevTrack(){
@@ -433,21 +533,17 @@ audio.addEventListener('durationchange',()=>{
 
 audio.addEventListener('ended',()=>{
   if(state.repeat===2){ audio.currentTime=0; audio.play(); return; }
-  if(state.queue.length > 1){
-    if(state.repeat===1 || state.idx < state.queue.length - 1) nextTrack();
-    else if(state.shuffle) nextTrack();
-    else { state.idx = 0; playCurrent(); }
-  }else if(state.favs.length > 1){
-    state.queue = state.favs.slice();
-    state.idx = Math.floor(Math.random()*state.queue.length);
-    playCurrent();
-  }else if(state.results.length > 1){
-    state.queue = state.results.slice();
-    state.idx = Math.floor(Math.random()*state.queue.length);
-    playCurrent();
-  }else{
-    state.playing=false; updatePlayUI();
+
+  if(state.idx >= state.queue.length - 2){
+    ensureRadioQueue(state.currentTrack).then(()=>{
+      if(state.queue.length > 1) nextTrack();
+      else { state.playing=false; updatePlayUI(); }
+    });
+    return;
   }
+
+  if(state.queue.length > 1) nextTrack();
+  else ensureRadioQueue(state.currentTrack).then(()=>{ if(state.queue.length>1) nextTrack(); });
 });
 
 audio.addEventListener('error',()=>{
@@ -469,6 +565,37 @@ function addHist(t){
   state.hist = state.hist.slice(0,50);
   saveHist();
 }
+
+// ===== SWIPE PARA CAMBIAR DE TEMA (deslizar izq/arriba = siguiente, der = anterior) =====
+function attachSwipe(el){
+  if(!el) return;
+  let x0=0, y0=0, tracking=false;
+
+  el.addEventListener('touchstart', e=>{
+    if(e.target.closest('button')) return;
+    const t = e.touches[0];
+    x0 = t.clientX; y0 = t.clientY; tracking = true;
+  }, {passive:true});
+
+  el.addEventListener('touchend', e=>{
+    if(!tracking) return;
+    tracking = false;
+    const t = e.changedTouches[0];
+    const dx = t.clientX - x0;
+    const dy = t.clientY - y0;
+    const absX = Math.abs(dx), absY = Math.abs(dy);
+
+    if(absX > 60 && absX > absY){
+      if(dx < 0) nextTrack();      // deslizar izquierda -> siguiente
+      else prevTrack();            // deslizar derecha -> anterior
+    } else if(absY > 70 && absY > absX){
+      if(dy < 0) nextTrack();      // deslizar arriba -> siguiente
+    }
+  }, {passive:true});
+}
+
+attachSwipe($('playerSwipeArea'));
+attachSwipe($('mini'));
 
 function setTab(tab){
   state.tab=tab; renderTabs();
