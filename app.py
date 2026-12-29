@@ -21,13 +21,13 @@ BASE_OPTS = {
     "noplaylist": True,
     "nocheckcertificate": True,
     "geo_bypass": True,
+    "impersonate": "chrome",
 }
 
 CLIENT_LISTS = [
     ["android_vr", "tv"],
     ["ios", "mweb"],
     ["tv_simply", "web_safari"],
-    ["android", "web"],
 ]
 
 def _search_sync(q: str, limit: int):
@@ -53,24 +53,23 @@ def _search_sync(q: str, limit: int):
 def _extract_stream(video_id: str):
     last_err = None
     for clients in CLIENT_LISTS:
-        for fmt in ["bestaudio[ext=m4a]/bestaudio/best", "bestaudio/best"]:
-            opts = {
-                **BASE_OPTS,
-                "format": fmt,
-                "extractor_args": {"youtube": {"player_client": clients}},
-            }
-            try:
-                with yt_dlp.YoutubeDL(opts) as ydl:
-                    info = ydl.extract_info(
-                        f"https://www.youtube.com/watch?v={video_id}",
-                        download=False
-                    )
-                url = info.get("url")
-                if url:
-                    return url, info.get("http_headers") or {}
-            except Exception as e:
-                last_err = str(e)
-                continue
+        opts = {
+            **BASE_OPTS,
+            "format": "bestaudio[ext=m4a]/bestaudio/best",
+            "extractor_args": {"youtube": {"player_client": clients}},
+        }
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(
+                    f"https://www.youtube.com/watch?v={video_id}",
+                    download=False
+                )
+            url = info.get("url")
+            if url:
+                return url, info.get("http_headers") or {}
+        except Exception as e:
+            last_err = str(e)
+            continue
     raise HTTPException(status_code=502, detail=f"No se pudo obtener audio: {last_err}")
 
 @app.get("/")
