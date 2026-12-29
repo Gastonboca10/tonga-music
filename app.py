@@ -1,9 +1,14 @@
 import asyncio
+import os
+import certifi
 from fastapi import FastAPI, Query, Request, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 import yt_dlp
 import httpx
+
+os.environ["SSL_CERT_FILE"] = certifi.where()
+os.environ["REQUESTS_CA_BUNDLE"] = certifi.where()
 
 app = FastAPI(title="Tonga Music API")
 
@@ -21,7 +26,6 @@ BASE_OPTS = {
     "noplaylist": True,
     "nocheckcertificate": True,
     "geo_bypass": True,
-    "impersonate": "chrome",
 }
 
 CLIENT_LISTS = [
@@ -89,18 +93,13 @@ async def stream(video_id: str, request: Request):
     url, ydl_headers = await asyncio.to_thread(_extract_stream, video_id)
 
     headers = {
-        "User-Agent": request.headers.get(
-            "user-agent",
-            "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36"
-        ),
+        "User-Agent": request.headers.get("user-agent", "Mozilla/5.0"),
         "Accept": "*/*",
         "Accept-Encoding": "identity",
     }
-
     for k, v in ydl_headers.items():
         if k.lower() not in ("host", "content-length"):
             headers[k] = v
-
     if "range" in request.headers:
         headers["Range"] = request.headers["range"]
 
@@ -123,7 +122,6 @@ async def stream(video_id: str, request: Request):
     for h in ["content-type", "content-length", "content-range", "accept-ranges"]:
         if h in upstream.headers:
             resp_headers[h] = upstream.headers[h]
-
     resp_headers.setdefault("accept-ranges", "bytes")
     resp_headers.setdefault("content-type", "audio/mp4")
 
