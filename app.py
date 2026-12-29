@@ -2,9 +2,10 @@ import asyncio
 import os
 import glob
 import hashlib
+import time
 from fastapi import FastAPI, Query, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 import yt_dlp
 import imageio_ffmpeg
 
@@ -28,10 +29,16 @@ BASE_OPTS = {
     "geo_bypass": True,
     "cachedir": False,
     "ffmpeg_location": FFMPEG_BIN,
+    "socket_timeout": 5,
+    "retries": 1,
+    "extractor_retries": 1,
 }
 
+SEARCH_CACHE = {}
+CACHE_TTL = 600
+
 def _search_sync(q: str, limit: int):
-    fetch_n = max(limit * 2, 30)
+    fetch_n = 20
     opts = {**BASE_OPTS, "extract_flat": True, "playlistend": fetch_n}
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(f"scsearch{fetch_n}:{q}", download=False)
@@ -46,7 +53,6 @@ def _search_sync(q: str, limit: int):
         if not url:
             continue
         dur = int(e.get("duration") or 0)
-        # Ocultar previews oficiales de 30-40s
         if 0 < dur <= 40:
             continue
         thumbs = e.get("thumbnails") or []
@@ -62,80 +68,146 @@ def _search_sync(q: str, limit: int):
             break
     return items
 
-def _download_track(target: str) -> str:
-    h = hashlib.md5(target.encode()).hexdigest()
-    out_base = f"/tmp/{h}"
-    mp3_path = out_base + ".mp3"
-
-    if os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 1000:
-        return mp3_path
-
-    # Limpiar archivos viejos de /tmp (máximo 15 temas en caché)
-    files = sorted(glob.glob("/tmp/*.mp3"), key=os.path.getmtime)
-    if len(files) > 15:
-        for f in files[:-15]:
-            try:
-                os.remove(f)
-            except Exception:
-                pass
-
-    opts = {
-        **BASE_OPTS,
-        "format": "bestaudio/best",
-        "outtmpl": out_base + ".%(ext)s",
-        "postprocessors": [{
-            "key": "FFmpegExtractAudio",
-            "preferredcodec": "mp3",
-            "preferredquality": "128",
-        }],
-    }
-
+def _get_stream_info(target: str):
+    opts = {**BASE_OPTS, "format": "bestaudio/best"}
     with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(target, download=True)
+        info = ydl.extract_info(target, download=False)
 
     if info.get("is_preview"):
-        if os.path.exists(mp3_path):
-            try:
-                os.remove(mp3_path)
-            except Exception:
-                pass
         raise HTTPException(
             status_code=403,
             detail="Este tema es solo preview (Go+). Probá con otro resultado."
         )
 
-    if os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 1000:
-        return mp3_path
+    url = info.get("url")
+    headers = info.get("http_headers") or {}
 
-    matches = glob.glob(out_base + ".*")
-    if matches:
-        return matches[0]
+    if not url and info.get("requested_formats"):
+        for f in info["requested_formats"]:
+            if f.get("url"):
+                url = f["url"]
+                headers = f.get("http_headers") or {}
+                break
 
-    raise HTTPException(status_code=500, detail="No se pudo convertir el audio a MP3.")
+    if not url:
+        raise HTTPException(status_code=404, detail="Sin URL de audio")
+
+    return url, headers
+
+def _clean_cache():
+    files = sorted(glob.glob("/tmp/*.mp3"), key=os.path.getmtime)
+    if len(files) > 20:
+        for f in files[:-20]:
+            try:
+                os.remove(f)
+            except Exception:
+                pass
 
 @app.get("/")
 def root():
-    return {"ok": True, "service": "Tonga Music API (SoundCloud MP3)"}
+    return {"ok": True, "service": "Tonga Music API (SoundCloud Stream)"}
 
 @app.get("/status")
 def status():
-    return {"ok": True, "ffmpeg": bool(FFMPEG_BIN), "mode": "soundcloud_no_cookies"}
+    return {"ok": True, "ffmpeg": bool(FFMPEG_BIN), "mode": "soundcloud_stream_fast"}
 
 @app.get("/search")
-async def search(q: str = Query(..., min_length=1), limit: int = 20):
+async def search(q: str = Query(..., min_length=1), limit: int = 15):
+    key = q.strip().lower()
+    now = time.time()
+    cached = SEARCH_CACHE.get(key)
+    if cached and (now - cached["ts"] < CACHE_TTL):
+        return {"items": cached["items"], "cached": True}
+
     try:
         items = await asyncio.to_thread(_search_sync, q, limit)
+        SEARCH_CACHE[key] = {"ts": now, "items": items}
         return {"items": items}
     except Exception as e:
+        if cached:
+            return {"items": cached["items"], "cached": True}
         raise HTTPException(status_code=502, detail=f"Error buscando: {e}")
 
 @app.get("/stream")
 async def stream(video_id: str):
+    h = hashlib.md5(video_id.encode()).hexdigest()
+    mp3_path = f"/tmp/{h}.mp3"
+
+    if os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 1000:
+        return FileResponse(mp3_path, media_type="audio/mpeg", filename="track.mp3")
+
+    _clean_cache()
+
     try:
-        path = await asyncio.to_thread(_download_track, video_id)
+        url, ydl_headers = await asyncio.to_thread(_get_stream_info, video_id)
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Error descargando tema: {e}")
+        raise HTTPException(status_code=502, detail=f"Error obteniendo audio: {e}")
 
-    return FileResponse(path, media_type="audio/mpeg", filename="track.mp3")
+    part_path = f"/tmp/{h}.part.mp3"
+
+    cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-y"]
+
+    ua = ydl_headers.get("User-Agent") or ydl_headers.get("user-agent")
+    if ua:
+        cmd += ["-user_agent", ua]
+
+    extra = "".join(
+        f"{k}: {v}\r\n"
+        for k, v in ydl_headers.items()
+        if k.lower() not in ("user-agent", "host", "content-length")
+    )
+    if extra:
+        cmd += ["-headers", extra]
+
+    cmd += [
+        "-i", url,
+        "-vn",
+        "-acodec", "libmp3lame",
+        "-b:a", "96k",
+        "-compression_level", "0",
+        "-f", "mp3",
+        "pipe:1",
+    ]
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+
+    f = open(part_path, "wb")
+
+    async def gen():
+        try:
+            while True:
+                chunk = await proc.stdout.read(16384)
+                if not chunk:
+                    break
+                f.write(chunk)
+                yield chunk
+        finally:
+            f.close()
+            if proc.returncode is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            try:
+                await proc.wait()
+            except Exception:
+                pass
+
+            if proc.returncode == 0 and os.path.exists(part_path) and os.path.getsize(part_path) > 1000:
+                try:
+                    os.replace(part_path, mp3_path)
+                except Exception:
+                    pass
+            elif os.path.exists(part_path):
+                try:
+                    os.remove(part_path)
+                except Exception:
+                    pass
+
+    return StreamingResponse(gen(), media_type="audio/mpeg")
