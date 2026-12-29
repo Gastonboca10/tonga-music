@@ -141,7 +141,15 @@ const state = {
 };
 
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-function fmtTime(sec){sec=Math.floor(sec||0);const m=Math.floor(sec/60),s=sec%60;return m+':'+String(s).padStart(2,'0')}
+
+function fmtTime(sec){
+  sec = Number(sec);
+  if(!isFinite(sec) || sec < 0) return '0:00';
+  sec = Math.floor(sec);
+  const m = Math.floor(sec/60), s = sec % 60;
+  return m + ':' + String(s).padStart(2,'0');
+}
+
 function setStatus(t){$('statusTag').textContent=t}
 
 function getList(){
@@ -152,9 +160,11 @@ function getList(){
 function isFav(videoId){
   return state.favs.some(x=>x.videoId===videoId);
 }
-
 function saveFavs(){
   localStorage.setItem('tonga_favs', JSON.stringify(state.favs));
+}
+function saveHist(){
+  localStorage.setItem('tonga_hist', JSON.stringify(state.hist));
 }
 
 function toggleFav(i, ev){
@@ -178,7 +188,7 @@ function removeFav(i, ev){
   if(ev) ev.stopPropagation();
   state.favs.splice(i,1);
   saveFavs();
-  setStatus('🗑️ Eliminado');
+  setStatus('🗑️ Eliminado de favoritos');
   refreshCurrentView();
 }
 
@@ -192,9 +202,27 @@ function clearFavs(){
   }
 }
 
+function removeHist(i, ev){
+  if(ev) ev.stopPropagation();
+  state.hist.splice(i,1);
+  saveHist();
+  setStatus('🗑️ Eliminado del historial');
+  refreshCurrentView();
+}
+
+function clearHist(){
+  if(!state.hist.length) return;
+  if(confirm('¿Borrar todo el historial?')){
+    state.hist = [];
+    saveHist();
+    setStatus('Historial vaciado');
+    refreshCurrentView();
+  }
+}
+
 function refreshCurrentView(){
   if(state.tab==='fav') renderFavs();
-  else if(state.tab==='hist') renderList(state.hist,'Sin historial todavía.');
+  else if(state.tab==='hist') renderHist();
   else renderSearch();
 }
 
@@ -223,7 +251,7 @@ async function doSearch(){
     const d = await r.json();
     state.results = (d.items||[]).map(x=>({
       id:x.videoId, videoId:x.videoId, title:x.title, artist:x.author,
-      thumb:x.thumb, duration:x.duration
+      thumb:x.thumb, duration:Number(x.duration)||0
     }));
     try{ localStorage.setItem(cacheKey, JSON.stringify({ts:Date.now(), items:state.results})); }catch(e){}
     renderSearch();
@@ -236,7 +264,7 @@ async function doSearch(){
 
 function renderSearch(){
   if(!state.results.length){ $('content').innerHTML='<div class="empty">Sin resultados.</div>'; return; }
-  $('content').innerHTML = '<div class="sec-title">Resultados</div>' + state.results.map((t,i)=>cardTrack(t,i,false)).join('');
+  $('content').innerHTML = '<div class="sec-title">Resultados</div>' + state.results.map((t,i)=>cardTrack(t,i,'search')).join('');
 }
 
 function renderFavs(){
@@ -245,15 +273,29 @@ function renderFavs(){
     return;
   }
   const head = `<div class="sec-title"><span>❤️ Favoritos (${state.favs.length})</span><button onclick="clearFavs()">🗑️ Borrar todos</button></div>`;
-  $('content').innerHTML = head + state.favs.map((t,i)=>cardTrack(t,i,true)).join('');
+  $('content').innerHTML = head + state.favs.map((t,i)=>cardTrack(t,i,'fav')).join('');
 }
 
-function cardTrack(t,i,isFavTab){
+function renderHist(){
+  if(!state.hist.length){
+    $('content').innerHTML = '<div class="empty">Sin historial todavía.</div>';
+    return;
+  }
+  const head = `<div class="sec-title"><span>🕘 Historial (${state.hist.length})</span><button onclick="clearHist()">🗑️ Borrar todo</button></div>`;
+  $('content').innerHTML = head + state.hist.map((t,i)=>cardTrack(t,i,'hist')).join('');
+}
+
+function cardTrack(t,i,mode){
   const fav = isFav(t.videoId);
-  const dur = t.duration ? fmtTime(t.duration) : '';
-  const actions = isFavTab
-    ? `<button class="delbtn" onclick="removeFav(${i}, event)">🗑️</button>`
-    : `<button class="favbtn ${fav?'on':''}" onclick="toggleFav(${i}, event)">${fav?'❤️':'🤍'}</button>`;
+  const dur = (Number(t.duration) > 0) ? fmtTime(t.duration) : '';
+  let actions = '';
+  if(mode === 'fav'){
+    actions = `<button class="delbtn" onclick="removeFav(${i}, event)">🗑️</button>`;
+  } else if(mode === 'hist'){
+    actions = `<button class="delbtn" onclick="removeHist(${i}, event)">🗑️</button>`;
+  } else {
+    actions = `<button class="favbtn ${fav?'on':''}" onclick="toggleFav(${i}, event)">${fav?'❤️':'🤍'}</button>`;
+  }
   return `<div class="card" onclick="playAt(${i})">
     <img src="${esc(t.thumb||'')}" onerror="this.style.visibility='hidden'">
     <div class="info"><div class="t">${esc(t.title)}</div>
@@ -272,11 +314,23 @@ function playAt(i){
   playCurrent();
 }
 
+function getTrackDuration(){
+  if(isFinite(audio.duration) && audio.duration > 0) return audio.duration;
+  if(state.currentTrack){
+    const d = Number(state.currentTrack.duration);
+    if(isFinite(d) && d > 0) return d;
+  }
+  return 0;
+}
+
 function playCurrent(){
   const t = state.queue[state.idx];
   if(!t) return;
   state.currentTrack = t;
   updatePlayerUI(t);
+  $('cur').textContent = '0:00';
+  $('dur').textContent = fmtTime(t.duration || 0);
+  $('seek').value = 0;
   setStatus('cargando audio...');
   audio.src = `${API}/stream?video_id=${encodeURIComponent(t.videoId)}`;
   audio.load();
@@ -285,7 +339,6 @@ function playCurrent(){
     addHist(t);
     openPlayer();
   }).catch((err)=>{
-    // Si falla por red/formato, saltar automáticamente al siguiente
     if(err && err.name === 'NotAllowedError'){
       setStatus('tocá ▶');
       state.playing = false; updatePlayUI();
@@ -344,7 +397,14 @@ function prevTrack(){
   playCurrent();
 }
 
-function seekTo(v){ if(audio.duration) audio.currentTime = (v/1000)*audio.duration; }
+function seekTo(v){
+  if(isFinite(audio.duration) && audio.duration > 0){
+    audio.currentTime = (v/1000)*audio.duration;
+  } else {
+    setStatus('esperá unos seg para adelantar');
+  }
+}
+
 function toggleShuffle(){ state.shuffle=!state.shuffle; $('btnShuffle').classList.toggle('off',!state.shuffle); }
 function cycleRepeat(){
   state.repeat=(state.repeat+1)%3;
@@ -354,23 +414,29 @@ function cycleRepeat(){
 }
 
 audio.addEventListener('timeupdate',()=>{
-  if(!audio.duration) return;
-  $('cur').textContent=fmtTime(audio.currentTime);
-  $('dur').textContent=fmtTime(audio.duration);
-  $('seek').value=(audio.currentTime/audio.duration)*1000;
+  const total = getTrackDuration();
+  $('cur').textContent = fmtTime(audio.currentTime);
+  $('dur').textContent = fmtTime(total);
+  if(total > 0){
+    $('seek').value = Math.min(1000, (audio.currentTime / total) * 1000);
+  }
 });
 
 audio.addEventListener('loadedmetadata',()=>{
   state.playing=true; updatePlayUI(); setStatus('reproduciendo');
+  $('dur').textContent = fmtTime(getTrackDuration());
+});
+
+audio.addEventListener('durationchange',()=>{
+  $('dur').textContent = fmtTime(getTrackDuration());
 });
 
 audio.addEventListener('ended',()=>{
   if(state.repeat===2){ audio.currentTime=0; audio.play(); return; }
-  // Reproducción continua estilo Spotify: nunca se frena al terminar la lista
   if(state.queue.length > 1){
     if(state.repeat===1 || state.idx < state.queue.length - 1) nextTrack();
     else if(state.shuffle) nextTrack();
-    else { state.idx = 0; playCurrent(); } // vuelve a empezar la lista
+    else { state.idx = 0; playCurrent(); }
   }else if(state.favs.length > 1){
     state.queue = state.favs.slice();
     state.idx = Math.floor(Math.random()*state.queue.length);
@@ -401,13 +467,13 @@ function addHist(t){
   state.hist = state.hist.filter(x=>x.videoId!==t.videoId);
   state.hist.unshift({...t});
   state.hist = state.hist.slice(0,50);
-  localStorage.setItem('tonga_hist', JSON.stringify(state.hist));
+  saveHist();
 }
 
 function setTab(tab){
   state.tab=tab; renderTabs();
   if(tab==='fav') renderFavs();
-  else if(tab==='hist') renderList(state.hist,'Sin historial todavía.');
+  else if(tab==='hist') renderHist();
   else if(state.results.length) renderSearch();
   else $('content').innerHTML='<div class="empty">Escribí un <b>artista</b> y tocá Buscar.</div>';
 }
@@ -416,10 +482,6 @@ function renderTabs(){
   $('tabFav').classList.toggle('on',state.tab==='fav');
   $('tabHist').classList.toggle('on',state.tab==='hist');
   $('searchbar').style.display = state.tab==='search'?'flex':'none';
-}
-function renderList(list,emptyMsg){
-  if(!list.length){ $('content').innerHTML=`<div class="empty">${emptyMsg}</div>`; return; }
-  $('content').innerHTML = list.map((t,i)=>cardTrack(t,i,false)).join('');
 }
 
 renderTabs();
