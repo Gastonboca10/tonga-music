@@ -311,12 +311,12 @@ function playAt(i){
   playCurrent();
 }
 
-function getTrackDuration(){
-  if(isFinite(audio.duration) && audio.duration > 0) return audio.duration;
+function getDisplayDuration(){
   if(state.currentTrack){
     const d = Number(state.currentTrack.duration);
     if(isFinite(d) && d > 0) return d;
   }
+  if(isFinite(audio.duration) && audio.duration > 0) return audio.duration;
   return 0;
 }
 
@@ -437,7 +437,7 @@ function ensureRadioQueue(baseTrack){
   return state.radioPromise;
 }
 
-// ===== MEDIA SESSION REFORZADO (PANTALLA BLOQUEADA / NOTIFICACIÓN) =====
+// ===== MEDIA SESSION (PANTALLA BLOQUEADA / NOTIFICACIÓN) =====
 function absUrl(u){
   if(!u) return DEFAULT_ART;
   try{ return new URL(u, location.href).href; }catch(e){ return DEFAULT_ART; }
@@ -450,8 +450,7 @@ function updateMediaSessionMetadata(t){
     const artwork = [
       { src: cover, sizes: '96x96', type: 'image/jpeg' },
       { src: cover, sizes: '256x256', type: 'image/jpeg' },
-      { src: cover, sizes: '512x512', type: 'image/jpeg' },
-      { src: DEFAULT_ART, sizes: '512x512', type: 'image/svg+xml' }
+      { src: cover, sizes: '512x512', type: 'image/jpeg' }
     ];
     navigator.mediaSession.metadata = new MediaMetadata({
       title: t.title || 'TONGA MUSIC',
@@ -465,13 +464,12 @@ function updateMediaSessionMetadata(t){
 
 function updatePositionState(){
   if(!('mediaSession' in navigator) || !('setPositionState' in navigator.mediaSession)) return;
-  const total = getTrackDuration();
-  if(!total || !isFinite(total) || total <= 0) return;
+  if(!isFinite(audio.duration) || audio.duration <= 0) return; // No enviar posición si es stream en vivo
   try{
     navigator.mediaSession.setPositionState({
-      duration: total,
+      duration: audio.duration,
       playbackRate: audio.playbackRate || 1,
-      position: Math.min(total, Math.max(0, audio.currentTime || 0))
+      position: Math.min(audio.duration, Math.max(0, audio.currentTime || 0))
     });
   }catch(e){}
 }
@@ -514,19 +512,21 @@ function setupMediaSession(){
   safeSet('nexttrack', () => nextTrack());
 
   safeSet('seekbackward', (details) => {
+    if(!isFinite(audio.duration) || audio.duration <= 0) return;
     const offset = (details && details.seekOffset) || 10;
     audio.currentTime = Math.max(0, audio.currentTime - offset);
     updatePositionState();
   });
 
   safeSet('seekforward', (details) => {
+    if(!isFinite(audio.duration) || audio.duration <= 0) return;
     const offset = (details && details.seekOffset) || 10;
-    const total = getTrackDuration();
-    audio.currentTime = total ? Math.min(total, audio.currentTime + offset) : audio.currentTime + offset;
+    audio.currentTime = Math.min(audio.duration, audio.currentTime + offset);
     updatePositionState();
   });
 
   safeSet('seekto', (details) => {
+    if(!isFinite(audio.duration) || audio.duration <= 0) return;
     if(details && details.seekTime != null){
       audio.currentTime = details.seekTime;
       updatePositionState();
@@ -554,7 +554,6 @@ function playCurrent(){
     state.playing = true;
     updatePlayUI();
     updateMediaSessionMetadata(t);
-    updatePositionState();
     setStatus('reproduciendo');
     addHist(t);
     openPlayer();
@@ -668,24 +667,24 @@ function cycleRepeat(){
 }
 
 audio.addEventListener('timeupdate',()=>{
-  const total = getTrackDuration();
+  const displayDur = getDisplayDuration();
   $('cur').textContent = fmtTime(audio.currentTime);
-  $('dur').textContent = fmtTime(total);
-  if(total > 0){
-    $('seek').value = Math.min(1000, (audio.currentTime / total) * 1000);
+  $('dur').textContent = fmtTime(displayDur);
+  if(isFinite(audio.duration) && audio.duration > 0){
+    $('seek').value = Math.min(1000, (audio.currentTime / audio.duration) * 1000);
     updatePositionState();
   }
 });
 
 audio.addEventListener('loadedmetadata',()=>{
   state.playing=true; updatePlayUI(); setStatus('reproduciendo');
-  $('dur').textContent = fmtTime(getTrackDuration());
+  $('dur').textContent = fmtTime(getDisplayDuration());
   if(state.currentTrack) updateMediaSessionMetadata(state.currentTrack);
   updatePositionState();
 });
 
 audio.addEventListener('durationchange',()=>{
-  $('dur').textContent = fmtTime(getTrackDuration());
+  $('dur').textContent = fmtTime(getDisplayDuration());
   updatePositionState();
 });
 
