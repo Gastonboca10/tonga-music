@@ -126,7 +126,7 @@
   </div>
 </div>
 
-<audio id="audio" preload="metadata" playsinline></audio>
+<audio id="audio" preload="auto" playsinline></audio>
 
 <script>
 const API = 'https://tonga-music.onrender.com';
@@ -228,7 +228,7 @@ async function doSearch(){
   if(!q) return;
   state.tab='search'; renderTabs();
 
-  const cacheKey = 'tonga_search_v3_' + q.toLowerCase();
+  const cacheKey = 'tonga_search_v4_' + q.toLowerCase();
   try{
     const c = JSON.parse(localStorage.getItem(cacheKey)||'null');
     if(c && c.ts && (Date.now()-c.ts < 3600000) && Array.isArray(c.items) && c.items.length){
@@ -437,7 +437,7 @@ function ensureRadioQueue(baseTrack){
   return state.radioPromise;
 }
 
-// ===== MEDIA SESSION (PANTALLA BLOQUEADA / NOTIFICACIÓN) =====
+// ===== MEDIA SESSION (PANTALLA BLOQUEADA) =====
 function absUrl(u){
   if(!u) return DEFAULT_ART;
   try{ return new URL(u, location.href).href; }catch(e){ return DEFAULT_ART; }
@@ -464,7 +464,7 @@ function updateMediaSessionMetadata(t){
 
 function updatePositionState(){
   if(!('mediaSession' in navigator) || !('setPositionState' in navigator.mediaSession)) return;
-  if(!isFinite(audio.duration) || audio.duration <= 0) return; // No enviar posición si es stream en vivo
+  if(!isFinite(audio.duration) || audio.duration <= 0) return;
   try{
     navigator.mediaSession.setPositionState({
       duration: audio.duration,
@@ -546,7 +546,7 @@ function playCurrent(){
   $('cur').textContent = '0:00';
   $('dur').textContent = fmtTime(t.duration || 0);
   $('seek').value = 0;
-  setStatus('cargando audio...');
+  setStatus('preparando MP3...');
 
   audio.src = `${API}/stream?video_id=${encodeURIComponent(t.videoId)}`;
   audio.load();
@@ -689,6 +689,7 @@ audio.addEventListener('durationchange',()=>{
 });
 
 audio.addEventListener('playing',()=>{
+  state.playing=true; updatePlayUI(); setStatus('reproduciendo');
   if(state.currentTrack) updateMediaSessionMetadata(state.currentTrack);
   updateMediaSessionState();
 });
