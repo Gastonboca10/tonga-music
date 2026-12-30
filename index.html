@@ -126,7 +126,7 @@
   </div>
 </div>
 
-<audio id="audio" preload="auto" playsinline></audio>
+<audio id="audio" preload="metadata" playsinline></audio>
 
 <script>
 const API = 'https://tonga-music.onrender.com';
@@ -228,7 +228,7 @@ async function doSearch(){
   if(!q) return;
   state.tab='search'; renderTabs();
 
-  const cacheKey = 'tonga_search_v4_' + q.toLowerCase();
+  const cacheKey = 'tonga_search_v5_' + q.toLowerCase();
   try{
     const c = JSON.parse(localStorage.getItem(cacheKey)||'null');
     if(c && c.ts && (Date.now()-c.ts < 3600000) && Array.isArray(c.items) && c.items.length){
@@ -243,7 +243,7 @@ async function doSearch(){
   setStatus('buscando...');
 
   try{
-    const r = await fetch(`${API}/search?q=${encodeURIComponent(q)}&limit=30`);
+    const r = await fetch(`${API}/search?q=${encodeURIComponent(q)}&limit=20`);
     if(!r.ok) throw new Error('HTTP '+r.status);
     const d = await r.json();
     state.results = (d.items||[]).map(x=>({
@@ -403,9 +403,9 @@ function ensureRadioQueue(baseTrack){
       let added = 0;
 
       for(const q of queries){
-        if(added >= 12) break;
+        if(added >= 10) break;
         try{
-          const r = await fetch(`${API}/search?q=${encodeURIComponent(q)}&limit=25`);
+          const r = await fetch(`${API}/search?q=${encodeURIComponent(q)}&limit=20`);
           if(!r.ok) continue;
           const d = await r.json();
           const items = (d.items || []).map(x=>({
@@ -414,7 +414,7 @@ function ensureRadioQueue(baseTrack){
           })).sort(()=>Math.random()-0.5);
 
           for(const it of items){
-            if(added >= 12) break;
+            if(added >= 10) break;
             if(!it.videoId || existingIds.has(it.videoId)) continue;
             existingIds.add(it.videoId);
             state.queue.push(it);
@@ -437,7 +437,7 @@ function ensureRadioQueue(baseTrack){
   return state.radioPromise;
 }
 
-// ===== MEDIA SESSION (PANTALLA BLOQUEADA) =====
+// ===== MEDIA SESSION =====
 function absUrl(u){
   if(!u) return DEFAULT_ART;
   try{ return new URL(u, location.href).href; }catch(e){ return DEFAULT_ART; }
@@ -546,7 +546,7 @@ function playCurrent(){
   $('cur').textContent = '0:00';
   $('dur').textContent = fmtTime(t.duration || 0);
   $('seek').value = 0;
-  setStatus('preparando MP3...');
+  setStatus('cargando tema...');
 
   audio.src = `${API}/stream?video_id=${encodeURIComponent(t.videoId)}`;
   audio.load();
@@ -562,11 +562,12 @@ function playCurrent(){
       ensureRadioQueue(t);
     }
   }).catch((err)=>{
+    if(err && err.name === 'AbortError') return;
     if(err && err.name === 'NotAllowedError'){
       setStatus('tocá ▶');
       state.playing = false; updatePlayUI();
     }else{
-      autoSkip('No disponible, saltando...');
+      setStatus('cargando...');
     }
   });
 }
@@ -584,7 +585,7 @@ function autoSkip(msg){
         else { state.playing = false; updatePlayUI(); }
       });
     }
-  }, 1200);
+  }, 2200);
 }
 
 function togglePlay(){
@@ -710,7 +711,9 @@ audio.addEventListener('ended',()=>{
 });
 
 audio.addEventListener('error',()=>{
-  autoSkip('Audio no disponible, saltando...');
+  if(audio.error && (audio.error.code === 3 || audio.error.code === 4)){
+    autoSkip('No disponible, saltando...');
+  }
 });
 
 function updatePlayerUI(t){
