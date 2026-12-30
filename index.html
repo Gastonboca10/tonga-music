@@ -128,7 +128,7 @@
   </div>
 </div>
 
-<audio id="audio" preload="auto" playsinline></audio>
+<audio id="audio" preload="none" playsinline></audio>
 
 <script>
 const API = 'https://tonga-music.onrender.com';
@@ -145,11 +145,6 @@ const state = {
   playedIds:new Set(), retriedId:null, retryLock:false
 };
 
-// Memoria temporal (RAM): hasta 6 temas en Blob para no cortar al bloquear pantalla
-const blobCache = new Map();
-const blobPromises = new Map();
-const MAX_BLOBS = 6;
-
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 
 function fmtTime(sec){
@@ -162,52 +157,9 @@ function fmtTime(sec){
 
 function setStatus(t){$('statusTag').textContent=t}
 
-async function getTrackBlobUrl(track){
-  const id = track.videoId;
-  if(blobCache.has(id)) return blobCache.get(id);
-  if(blobPromises.has(id)) return blobPromises.get(id);
-
-  const p = (async () => {
-    const r = await fetch(`${API}/stream?video_id=${encodeURIComponent(id)}`);
-    if(!r.ok) throw new Error('HTTP '+r.status);
-    const blob = await r.blob();
-    if(!blob || blob.size < 1000) throw new Error('Audio vacío');
-    const url = URL.createObjectURL(blob);
-
-    if(blobCache.size >= MAX_BLOBS){
-      for(const [k, u] of blobCache.entries()){
-        if(k === id || (state.currentTrack && k === state.currentTrack.videoId)) continue;
-        blobCache.delete(k);
-        try{ URL.revokeObjectURL(u); }catch(e){}
-        break;
-      }
-    }
-
-    blobCache.set(id, url);
-    blobPromises.delete(id);
-    return url;
-  })().catch(err => {
-    blobPromises.delete(id);
-    throw err;
-  });
-
-  blobPromises.set(id, p);
-  return p;
-}
-
-function preloadNextTrack(){
-  if(!state.queue.length) return;
-  const nextIdx = state.idx + 1;
-  if(nextIdx >= state.queue.length) return;
-  const next = state.queue[nextIdx];
-  if(!next) return;
-  if(blobCache.has(next.videoId) || blobPromises.has(next.videoId)) return;
-  getTrackBlobUrl(next).catch(()=>{});
-}
-
 function saveViewState(){
   try{
-    localStorage.setItem('tonga_view_v6', JSON.stringify({
+    localStorage.setItem('tonga_view_v7', JSON.stringify({
       q: $('q').value,
       tab: state.tab,
       results: state.results,
@@ -220,7 +172,7 @@ function saveViewState(){
 
 function restoreViewState(){
   try{
-    const s = JSON.parse(localStorage.getItem('tonga_view_v6')||'null');
+    const s = JSON.parse(localStorage.getItem('tonga_view_v7')||'null');
     if(!s) return;
     if(s.q) $('q').value = s.q;
     if(Array.isArray(s.results) && s.results.length) state.results = s.results;
@@ -308,7 +260,7 @@ async function doSearch(){
   if(!q) return;
   state.tab='search'; renderTabs();
 
-  const cacheKey = 'tonga_search_v8_' + q.toLowerCase();
+  const cacheKey = 'tonga_search_v9_' + q.toLowerCase();
   try{
     const c = JSON.parse(localStorage.getItem(cacheKey)||'null');
     if(c && c.ts && (Date.now()-c.ts < 3600000) && Array.isArray(c.items) && c.items.length){
@@ -620,7 +572,7 @@ function setupMediaSession(){
 
 setupMediaSession();
 
-async function playCurrent(){
+function playCurrent(){
   const t = state.queue[state.idx] || state.currentTrack;
   if(!t) return;
   state.currentTrack = t;
@@ -631,14 +583,11 @@ async function playCurrent(){
   $('cur').textContent = '0:00';
   $('dur').textContent = fmtTime(t.duration || 0);
   $('seek').value = 0;
-  setStatus('cargando tema...');
+  setStatus('cargando audio...');
 
-  try{
-    const blobUrl = await getTrackBlobUrl(t);
-    audio.src = blobUrl;
-    audio.load();
-    await audio.play();
-
+  audio.src = `${API}/stream?video_id=${encodeURIComponent(t.videoId)}`;
+  audio.load();
+  audio.play().then(()=>{
     state.playing = true;
     updatePlayUI();
     updateMediaSessionMetadata(t);
@@ -647,35 +596,18 @@ async function playCurrent(){
     openPlayer();
     saveViewState();
 
-    setTimeout(()=>{
-      preloadNextTrack();
-    }, 1200);
-
     if(state.idx >= state.queue.length - 2){
       ensureRadioQueue(t);
     }
-  }catch(err){
+  }).catch((err)=>{
     if(err && err.name === 'AbortError') return;
     if(err && err.name === 'NotAllowedError'){
       setStatus('tocá ▶');
       state.playing = false; updatePlayUI();
     }else{
-      try{
-        audio.src = `${API}/stream?video_id=${encodeURIComponent(t.videoId)}`;
-        audio.load();
-        await audio.play();
-        state.playing = true;
-        updatePlayUI();
-        setStatus('reproduciendo');
-        addHist(t);
-        openPlayer();
-        saveViewState();
-      }catch(e2){
-        setStatus('error de audio');
-        autoSkip('No disponible, saltando...');
-      }
+      setStatus('cargando...');
     }
-  }
+  });
 }
 
 function autoSkip(msg){
