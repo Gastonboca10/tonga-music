@@ -38,23 +38,25 @@ SEARCH_CACHE = {}
 CACHE_TTL = 600
 
 def _search_sync(q: str, limit: int):
-    fetch_n = 20
+    fetch_n = min(max(limit * 2, 25), 55)
     opts = {**BASE_OPTS, "extract_flat": True, "playlistend": fetch_n}
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(f"scsearch{fetch_n}:{q}", download=False)
 
     items = []
+    seen = set()
     for e in (info.get("entries") or []):
         if not e:
             continue
         if e.get("is_preview"):
             continue
         url = e.get("url") or e.get("webpage_url")
-        if not url:
+        if not url or url in seen:
             continue
         dur = int(e.get("duration") or 0)
         if 0 < dur <= 40:
             continue
+        seen.add(url)
         thumbs = e.get("thumbnails") or []
         thumb = thumbs[-1].get("url") if thumbs else (e.get("thumbnail") or "")
         items.append({
@@ -109,10 +111,10 @@ def root():
 
 @app.get("/status")
 def status():
-    return {"ok": True, "ffmpeg": bool(FFMPEG_BIN), "mode": "soundcloud_stream_fast"}
+    return {"ok": True, "ffmpeg": bool(FFMPEG_BIN), "mode": "soundcloud_stream_radio"}
 
 @app.get("/search")
-async def search(q: str = Query(..., min_length=1), limit: int = 15):
+async def search(q: str = Query(..., min_length=1), limit: int = 30):
     key = q.strip().lower()
     now = time.time()
     cached = SEARCH_CACHE.get(key)
