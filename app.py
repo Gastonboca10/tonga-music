@@ -1,12 +1,10 @@
 import asyncio
 import os
 import glob
-import hashlib
 import time
-import mimetypes
 from fastapi import FastAPI, Query, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import RedirectResponse, StreamingResponse
 import yt_dlp
 import imageio_ffmpeg
 
@@ -30,7 +28,7 @@ BASE_OPTS = {
     "geo_bypass": True,
     "cachedir": False,
     "ffmpeg_location": FFMPEG_BIN,
-    "socket_timeout": 10,
+    "socket_timeout": 6,
     "retries": 1,
     "extractor_retries": 1,
 }
@@ -39,7 +37,7 @@ SEARCH_CACHE = {}
 CACHE_TTL = 600
 
 def _search_sync(q: str, limit: int):
-    fetch_n = 22
+    fetch_n = 16
     opts = {**BASE_OPTS, "extract_flat": True, "playlistend": fetch_n}
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(f"scsearch{fetch_n}:{q}", download=False)
@@ -71,114 +69,42 @@ def _search_sync(q: str, limit: int):
             break
     return items
 
-def _find_cached_file(h: str):
-    for ext in ("mp3", "m4a", "webm", "ogg", "opus", "aac", "wav"):
-        p = f"/tmp/{h}.{ext}"
-        if os.path.exists(p) and os.path.getsize(p) > 1000:
-            return p
-    return None
+def _extract_direct(target: str):
+    opts = {
+        **BASE_OPTS,
+        "format": "http_mp3_128/bestaudio[protocol^=http]/bestaudio/best",
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(target, download=False)
 
-def _clean_cache():
-    now = time.time()
-    for f in glob.glob("/tmp/*.part"):
-        try:
-            if now - os.path.getmtime(f) > 600:
-                os.remove(f)
-        except Exception:
-            pass
+    if info.get("is_preview"):
+        raise HTTPException(
+            status_code=403,
+            detail="Este tema es solo preview (Go+). Probá con otro resultado."
+        )
 
-    files = []
-    for ext in ("mp3", "m4a", "webm", "ogg", "opus", "aac", "wav"):
-        files.extend(glob.glob(f"/tmp/*.{ext}"))
-    files.sort(key=os.path.getmtime)
-    if len(files) > 20:
-        for f in files[:-20]:
-            try:
-                os.remove(f)
-            except Exception:
-                pass
+    url = info.get("url")
+    headers = info.get("http_headers") or {}
 
-def _download_track(target: str) -> str:
-    h = hashlib.md5(target.encode()).hexdigest()
-    cached = _find_cached_file(h)
-    if cached:
-        return cached
+    if not url and info.get("requested_formats"):
+        for f in info["requested_formats"]:
+            if f.get("url"):
+                url = f["url"]
+                headers = f.get("http_headers") or {}
+                break
 
-    _clean_cache()
-    out_base = f"/tmp/{h}"
+    if not url:
+        raise HTTPException(status_code=404, detail="Sin URL de audio")
 
-    # 1) Preferir MP3 directo de SoundCloud (rápido, sin recodificar)
-    try:
-        opts = {
-            **BASE_OPTS,
-            "format": "http_mp3_128/bestaudio[protocol^=http]/bestaudio/best",
-            "outtmpl": out_base + ".%(ext)s",
-        }
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(target, download=True)
-
-        if info.get("is_preview"):
-            raise HTTPException(
-                status_code=403,
-                detail="Este tema es solo preview (Go+). Probá con otro resultado."
-            )
-
-        cached = _find_cached_file(h)
-        if cached:
-            return cached
-    except HTTPException:
-        raise
-    except Exception:
-        pass
-
-    # 2) Respaldo con mejor audio disponible
-    try:
-        opts2 = {
-            **BASE_OPTS,
-            "format": "bestaudio/best",
-            "outtmpl": out_base + ".%(ext)s",
-        }
-        with yt_dlp.YoutubeDL(opts2) as ydl:
-            info = ydl.extract_info(target, download=True)
-
-        if info.get("is_preview"):
-            raise HTTPException(
-                status_code=403,
-                detail="Este tema es solo preview (Go+). Probá con otro resultado."
-            )
-
-        cached = _find_cached_file(h)
-        if cached:
-            return cached
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Error descargando tema: {e}")
-
-    raise HTTPException(status_code=500, detail="No se pudo preparar el audio.")
-
-def _media_type_for(path: str) -> str:
-    ext = os.path.splitext(path)[1].lower().lstrip(".")
-    if ext == "mp3":
-        return "audio/mpeg"
-    if ext in ("m4a", "mp4", "aac"):
-        return "audio/mp4"
-    if ext == "webm":
-        return "audio/webm"
-    if ext in ("ogg", "opus"):
-        return "audio/ogg"
-    if ext == "wav":
-        return "audio/wav"
-    mt, _ = mimetypes.guess_type(path)
-    return mt or "audio/mpeg"
+    return url, headers
 
 @app.get("/")
 def root():
-    return {"ok": True, "service": "Tonga Music API (Fast File Cache)"}
+    return {"ok": True, "service": "Tonga Music API (Fast Redirect)"}
 
 @app.get("/status")
 def status():
-    return {"ok": True, "ffmpeg": bool(FFMPEG_BIN), "mode": "soundcloud_fast_file_cache"}
+    return {"ok": True, "ffmpeg": bool(FFMPEG_BIN), "mode": "soundcloud_fast_redirect"}
 
 @app.get("/search")
 async def search(q: str = Query(..., min_length=1), limit: int = 15):
@@ -189,7 +115,7 @@ async def search(q: str = Query(..., min_length=1), limit: int = 15):
         return {"items": cached["items"], "cached": True}
 
     try:
-        items = await asyncio.to_thread(_search_sync, q, min(limit, 20))
+        items = await asyncio.to_thread(_search_sync, q, min(limit, 16))
         SEARCH_CACHE[key] = {"ts": now, "items": items}
         return {"items": items}
     except Exception as e:
@@ -200,14 +126,38 @@ async def search(q: str = Query(..., min_length=1), limit: int = 15):
 @app.get("/stream")
 async def stream(video_id: str):
     try:
-        path = await asyncio.to_thread(_download_track, video_id)
+        url, ydl_headers = await asyncio.to_thread(_extract_direct, video_id)
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Error preparando tema: {e}")
+        raise HTTPException(status_code=502, detail=f"Error obteniendo audio: {e}")
 
-    return FileResponse(
-        path,
-        media_type=_media_type_for(path),
-        headers={"Cache-Control": "public, max-age=86400"}
+    # Si es un MP3/HTTP directo, el celular lo reproduce directo desde SoundCloud (rápido y con Range)
+    if url and ".m3u8" not in url and "mpegurl" not in url.lower():
+        return RedirectResponse(url=url, status_code=302)
+
+    # Respaldo: si SoundCloud devolvió HLS, convertimos al vuelo con FFmpeg
+    cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-y", "-i", url, "-vn",
+           "-acodec", "libmp3lame", "-b:a", "96k", "-f", "mp3", "pipe:1"]
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
     )
+
+    async def gen():
+        try:
+            while True:
+                chunk = await proc.stdout.read(16384)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            if proc.returncode is None:
+                try: proc.terminate()
+                except Exception: pass
+            try: await proc.wait()
+            except Exception: pass
+
+    return StreamingResponse(gen(), media_type="audio/mpeg")
