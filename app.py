@@ -1,14 +1,15 @@
 import asyncio
 import os
-import glob
 import time
-from fastapi import FastAPI, Query, HTTPException
+from typing import Optional
+from fastapi import FastAPI, Query, Request, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse, StreamingResponse
 import yt_dlp
 import imageio_ffmpeg
 
 FFMPEG_BIN = imageio_ffmpeg.get_ffmpeg_exe()
+APP_PIN = (os.getenv("APP_PIN") or "").strip()
 
 app = FastAPI(title="Tonga Music API")
 
@@ -35,6 +36,13 @@ BASE_OPTS = {
 
 SEARCH_CACHE = {}
 CACHE_TTL = 600
+
+def _check_pin(request: Request, pin: Optional[str]):
+    if not APP_PIN:
+        return
+    provided = pin or request.headers.get("x-app-pin")
+    if (provided or "").strip() != APP_PIN:
+        raise HTTPException(status_code=401, detail="PIN incorrecto o requerido")
 
 def _search_sync(q: str, limit: int):
     fetch_n = 16
@@ -100,14 +108,33 @@ def _extract_direct(target: str):
 
 @app.get("/")
 def root():
-    return {"ok": True, "service": "Tonga Music API (Fast Redirect)"}
+    return {"ok": True, "service": "Tonga Music API (Fast Redirect + PIN)"}
 
 @app.get("/status")
 def status():
-    return {"ok": True, "ffmpeg": bool(FFMPEG_BIN), "mode": "soundcloud_fast_redirect"}
+    return {
+        "ok": True,
+        "ffmpeg": bool(FFMPEG_BIN),
+        "mode": "soundcloud_fast_redirect",
+        "pin_required": bool(APP_PIN),
+    }
+
+@app.get("/auth")
+def auth(pin: Optional[str] = Query(default=None)):
+    if not APP_PIN:
+        return {"ok": True, "pin_required": False}
+    ok = (pin or "").strip() == APP_PIN
+    return {"ok": ok, "pin_required": True}
 
 @app.get("/search")
-async def search(q: str = Query(..., min_length=1), limit: int = 15):
+async def search(
+    request: Request,
+    q: str = Query(..., min_length=1),
+    limit: int = 15,
+    pin: Optional[str] = Query(default=None),
+):
+    _check_pin(request, pin)
+
     key = q.strip().lower()
     now = time.time()
     cached = SEARCH_CACHE.get(key)
@@ -124,7 +151,13 @@ async def search(q: str = Query(..., min_length=1), limit: int = 15):
         raise HTTPException(status_code=502, detail=f"Error buscando: {e}")
 
 @app.get("/stream")
-async def stream(video_id: str):
+async def stream(
+    request: Request,
+    video_id: str = Query(...),
+    pin: Optional[str] = Query(default=None),
+):
+    _check_pin(request, pin)
+
     try:
         url, ydl_headers = await asyncio.to_thread(_extract_direct, video_id)
     except HTTPException:
@@ -132,14 +165,17 @@ async def stream(video_id: str):
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"Error obteniendo audio: {e}")
 
-    # Si es un MP3/HTTP directo, el celular lo reproduce directo desde SoundCloud (rápido y con Range)
+    # Redirección directa a SoundCloud (rápido y soporta Range)
     if url and ".m3u8" not in url and "mpegurl" not in url.lower():
         return RedirectResponse(url=url, status_code=302)
 
-    # Respaldo: si SoundCloud devolvió HLS, convertimos al vuelo con FFmpeg
-    cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-y", "-i", url, "-vn",
-           "-acodec", "libmp3lame", "-b:a", "96k", "-f", "mp3", "pipe:1"]
-
+    # Respaldo FFmpeg si deviene en HLS
+    cmd = [
+        FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-y",
+        "-i", url, "-vn",
+        "-acodec", "libmp3lame", "-b:a", "96k",
+        "-f", "mp3", "pipe:1",
+    ]
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
@@ -155,9 +191,13 @@ async def stream(video_id: str):
                 yield chunk
         finally:
             if proc.returncode is None:
-                try: proc.terminate()
-                except Exception: pass
-            try: await proc.wait()
-            except Exception: pass
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            try:
+                await proc.wait()
+            except Exception:
+                pass
 
     return StreamingResponse(gen(), media_type="audio/mpeg")
