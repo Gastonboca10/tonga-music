@@ -147,7 +147,7 @@
   </div>
 </div>
 
-<audio id="audio" preload="none" playsinline></audio>
+<audio id="audio" preload="auto" playsinline></audio>
 
 <script>
 const API = 'https://tonga-music.onrender.com';
@@ -674,9 +674,7 @@ function playCurrent(){
   lastPos = 0;
   setStatus('cargando audio...');
 
-  try{ audio.pause(); }catch(e){}
   audio.src = streamUrl(t, true);
-  try{ audio.load(); }catch(e){}
 
   audio.play().then(()=>{
     if(myToken !== state.loadToken) return;
@@ -698,12 +696,10 @@ function playCurrent(){
       setStatus('tocá ▶');
       state.playing = false; updatePlayUI();
     }else{
-      // Reintentar una vez; si falla, saltar
       setStatus('reintentando...');
       setTimeout(()=>{
         if(myToken !== state.loadToken) return;
         audio.src = streamUrl(t, true);
-        audio.load();
         audio.play().catch(()=>{ autoSkip('Audio no disponible, saltando...'); });
       }, 700);
     }
@@ -857,7 +853,6 @@ audio.addEventListener('playing',()=>{
   updateMediaSessionState();
 });
 
-// ===== CAMBIO DE TEMA AL TERMINAR (SÍNCRONO, FUNCIONA CON PANTALLA BLOQUEADA) =====
 audio.addEventListener('ended',()=>{
   if(state.repeat===2){ audio.currentTime=0; audio.play(); return; }
 
@@ -900,7 +895,6 @@ audio.addEventListener('error', async ()=>{
     const t = state.currentTrack;
     if(!t) return;
     audio.src = streamUrl(t, true);
-    audio.load();
     const onMeta = ()=>{
       audio.removeEventListener('loadedmetadata', onMeta);
       try{ if(pos > 0) audio.currentTime = pos; }catch(e){}
@@ -914,7 +908,6 @@ audio.addEventListener('error', async ()=>{
   autoSkip('No disponible, saltando...');
 });
 
-// ===== AL DESBLOQUEAR: REANUDAR EN LA MISMA POSICIÓN =====
 function tryResumeOnVisible(){
   if(document.hidden) return;
   if(!state.currentTrack || state.userPaused) return;
@@ -924,7 +917,6 @@ function tryResumeOnVisible(){
       const t = state.currentTrack;
       const pos = lastPos || 0;
       audio.src = streamUrl(t, true);
-      audio.load();
       const onMeta = ()=>{
         audio.removeEventListener('loadedmetadata', onMeta);
         try{ if(pos > 0) audio.currentTime = pos; }catch(e){}
