@@ -166,6 +166,9 @@ const state = {
   pinRequired: false
 };
 
+let lastPos = 0;
+let resumeAttempt = 0;
+
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 
 function fmtTime(sec){
@@ -253,7 +256,7 @@ async function checkAuthOnStart(){
 
 function saveViewState(){
   try{
-    localStorage.setItem('tonga_view_v8', JSON.stringify({
+    localStorage.setItem('tonga_view_v9', JSON.stringify({
       q: $('q').value,
       tab: state.tab,
       results: state.results,
@@ -266,7 +269,7 @@ function saveViewState(){
 
 function restoreViewState(){
   try{
-    const s = JSON.parse(localStorage.getItem('tonga_view_v8')||'null');
+    const s = JSON.parse(localStorage.getItem('tonga_view_v9')||'null');
     if(!s) return;
     if(s.q) $('q').value = s.q;
     if(Array.isArray(s.results) && s.results.length) state.results = s.results;
@@ -354,7 +357,7 @@ async function doSearch(){
   if(!q) return;
   state.tab='search'; renderTabs();
 
-  const cacheKey = 'tonga_search_v10_' + q.toLowerCase() + '_' + (state.pin || '');
+  const cacheKey = 'tonga_search_v11_' + q.toLowerCase() + '_' + (state.pin || '');
   try{
     const c = JSON.parse(localStorage.getItem(cacheKey)||'null');
     if(c && c.ts && (Date.now()-c.ts < 3600000) && Array.isArray(c.items) && c.items.length){
@@ -443,6 +446,7 @@ function playAt(i){
   state.skipLock = false;
   state.retriedId = null;
   state.userPaused = false;
+  lastPos = 0;
   playCurrent();
   saveViewState();
 }
@@ -763,12 +767,14 @@ function nextTrack(){
     let n = state.idx;
     while(n === state.idx) n = Math.floor(Math.random()*state.queue.length);
     state.idx = n;
+    lastPos = 0;
     playCurrent();
     return;
   }
 
   if(state.idx < state.queue.length - 1){
     state.idx++;
+    lastPos = 0;
     playCurrent();
     return;
   }
@@ -777,17 +783,21 @@ function nextTrack(){
   ensureRadioQueue(state.currentTrack).then(()=>{
     if(state.idx < state.queue.length - 1){
       state.idx++;
+      lastPos = 0;
       playCurrent();
     }else if(state.results.length > 1){
       state.queue = state.results.slice();
       state.idx = Math.floor(Math.random()*state.queue.length);
+      lastPos = 0;
       playCurrent();
     }else if(state.favs.length > 1){
       state.queue = state.favs.slice();
       state.idx = Math.floor(Math.random()*state.queue.length);
+      lastPos = 0;
       playCurrent();
     }else{
       state.idx = 0;
+      lastPos = 0;
       playCurrent();
     }
   });
@@ -795,14 +805,16 @@ function nextTrack(){
 
 function prevTrack(){
   if(!state.queue.length) return;
-  if(audio.currentTime>3){ audio.currentTime=0; return; }
+  if(audio.currentTime>3){ audio.currentTime=0; lastPos = 0; return; }
   state.idx = (state.idx - 1 + state.queue.length) % state.queue.length;
+  lastPos = 0;
   playCurrent();
 }
 
 function seekTo(v){
   if(isFinite(audio.duration) && audio.duration > 0){
     audio.currentTime = (v/1000)*audio.duration;
+    lastPos = audio.currentTime;
     updatePositionState();
   } else {
     setStatus('esperá unos seg para adelantar');
@@ -818,6 +830,7 @@ function cycleRepeat(){
 }
 
 audio.addEventListener('timeupdate',()=>{
+  lastPos = audio.currentTime || 0;
   const total = getTrackDuration();
   $('cur').textContent = fmtTime(audio.currentTime);
   $('dur').textContent = fmtTime(total);
@@ -885,7 +898,7 @@ audio.addEventListener('error', async ()=>{
   if(state.retriedId !== state.currentTrack.videoId){
     state.retriedId = state.currentTrack.videoId;
     state.retryLock = true;
-    const pos = audio.currentTime || 0;
+    const pos = lastPos || audio.currentTime || 0;
     setStatus('reconectando...');
     setTimeout(()=>{
       state.retryLock = false;
@@ -906,11 +919,50 @@ audio.addEventListener('error', async ()=>{
   autoSkip('No disponible, saltando...');
 });
 
-document.addEventListener('visibilitychange', ()=>{
-  if(!document.hidden && state.playing && audio.paused && !state.userPaused && audio.src){
-    audio.play().catch(()=>{});
+// ===== AL DESBLOQUEAR / VOLVER A LA APP: REANUDAR EN LA MISMA POSICIÓN =====
+function tryResumeOnVisible(){
+  if(document.hidden) return;
+  if(!state.currentTrack || state.userPaused) return;
+
+  // Si quedó pausado sin que el usuario haya pausado, o perdió el audio, reanuda
+  if(state.playing && audio.paused){
+    if(!audio.src || audio.error){
+      const t = state.currentTrack;
+      const pos = lastPos || 0;
+      audio.src = withPin(`${API}/stream?video_id=${encodeURIComponent(t.videoId)}&r=${Date.now()}`);
+      audio.load();
+      const onMeta = ()=>{
+        audio.removeEventListener('loadedmetadata', onMeta);
+        try{ if(pos > 0) audio.currentTime = pos; }catch(e){}
+        audio.play().catch(()=>{});
+      };
+      audio.addEventListener('loadedmetadata', onMeta);
+    }else{
+      audio.play().catch(()=>{});
+    }
   }
+}
+
+document.addEventListener('visibilitychange', ()=>{
+  if(document.hidden){
+    resumeAttempt = 0;
+    return;
+  }
+  // Intentar reanudar varias veces por si Android tarda en liberar el foco de audio
+  tryResumeOnVisible();
+  resumeAttempt = 0;
+  const timer = setInterval(()=>{
+    resumeAttempt++;
+    if(document.hidden || resumeAttempt > 4){
+      clearInterval(timer);
+      return;
+    }
+    tryResumeOnVisible();
+  }, 700);
 });
+
+window.addEventListener('pageshow', ()=>{ tryResumeOnVisible(); });
+window.addEventListener('focus', ()=>{ tryResumeOnVisible(); });
 
 function updatePlayerUI(t){
   $('pTitle').textContent=t.title; $('pArtist').textContent=t.artist;
