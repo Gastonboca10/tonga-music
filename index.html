@@ -74,6 +74,16 @@
   #mini .btns{display:flex;gap:4px}
   #mini .btns button{width:36px;height:36px;border-radius:50%;background:var(--card2);border:0;color:var(--txt);font-size:14px}
   #mini .btns button.play{background:var(--acc);color:#fff}
+
+  .hidden{display:none!important}
+  #pinGate{position:fixed;inset:0;background:#0b0b0f;z-index:300;display:flex;align-items:center;justify-content:center;padding:20px}
+  #pinGate .pinbox{width:100%;max-width:340px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:22px;text-align:center}
+  #pinGate .pinbox .logo{font-weight:900;font-size:22px;margin-bottom:8px}
+  #pinGate .pinbox .logo span{color:var(--acc)}
+  #pinGate p{font-size:13px;color:var(--mut);margin:8px 0 14px}
+  #pinGate input{width:100%;background:var(--card2);border:1px solid var(--line);color:var(--txt);padding:12px 14px;border-radius:12px;font-size:18px;text-align:center;letter-spacing:4px;outline:none;margin-bottom:12px}
+  #pinGate input:focus{border-color:var(--acc)}
+  #pinGate button{width:100%;background:var(--acc);color:#fff;border:0;padding:12px;border-radius:12px;font-weight:700;font-size:15px;cursor:pointer}
 </style>
 </head>
 <body>
@@ -128,6 +138,15 @@
   </div>
 </div>
 
+<div id="pinGate" class="hidden">
+  <div class="pinbox">
+    <div class="logo">TONGA <span>MUSIC</span></div>
+    <p id="pinMsg">Ingresá el PIN para continuar</p>
+    <input id="pinInput" type="password" inputmode="numeric" maxlength="12" placeholder="PIN" onkeydown="if(event.key==='Enter')submitPin()">
+    <button onclick="submitPin()">Entrar</button>
+  </div>
+</div>
+
 <audio id="audio" preload="none" playsinline></audio>
 
 <script>
@@ -142,7 +161,9 @@ const state = {
   hist: JSON.parse(localStorage.getItem('tonga_hist')||'[]'),
   results:[], currentTrack:null, skipLock:false,
   radioLoading:false, radioLastId:null, radioPromise:null,
-  playedIds:new Set(), retriedId:null, retryLock:false
+  playedIds:new Set(), retriedId:null, retryLock:false,
+  pin: localStorage.getItem('tonga_pin') || '',
+  pinRequired: false
 };
 
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
@@ -157,9 +178,82 @@ function fmtTime(sec){
 
 function setStatus(t){$('statusTag').textContent=t}
 
+function withPin(url){
+  if(!state.pin) return url;
+  return url + (url.includes('?') ? '&' : '?') + 'pin=' + encodeURIComponent(state.pin);
+}
+
+function showPinGate(msg){
+  $('pinGate').classList.remove('hidden');
+  $('pinMsg').textContent = msg || 'Ingresá el PIN para continuar';
+  setTimeout(()=>{ try{$('pinInput').focus();}catch(e){} }, 150);
+}
+
+function hidePinGate(){
+  $('pinGate').classList.add('hidden');
+}
+
+function handleUnauthorized(){
+  state.pin = '';
+  state.pinRequired = true;
+  localStorage.removeItem('tonga_pin');
+  showPinGate('El PIN cambió o es incorrecto. Ingresá el nuevo PIN.');
+}
+
+async function submitPin(){
+  const val = $('pinInput').value.trim();
+  if(!val){
+    $('pinMsg').textContent = 'Escribí el PIN';
+    return;
+  }
+  try{
+    const r = await fetch(`${API}/auth?pin=${encodeURIComponent(val)}`);
+    const d = await r.json();
+    if(d && d.ok){
+      state.pin = val;
+      state.pinRequired = !!d.pin_required;
+      localStorage.setItem('tonga_pin', val);
+      hidePinGate();
+      $('pinInput').value = '';
+      setStatus('listo');
+    }else{
+      $('pinMsg').textContent = 'PIN incorrecto';
+      $('pinInput').value = '';
+    }
+  }catch(e){
+    $('pinMsg').textContent = 'Sin conexión con el servidor';
+  }
+}
+
+async function checkAuthOnStart(){
+  try{
+    const r = await fetch(`${API}/status`);
+    const d = await r.json();
+    state.pinRequired = !!d.pin_required;
+    if(!state.pinRequired){
+      hidePinGate();
+      return true;
+    }
+    if(!state.pin){
+      showPinGate('Ingresá el PIN para continuar');
+      return false;
+    }
+    const ar = await fetch(`${API}/auth?pin=${encodeURIComponent(state.pin)}`);
+    const ad = await ar.json();
+    if(ad && ad.ok){
+      hidePinGate();
+      return true;
+    }
+    handleUnauthorized();
+    return false;
+  }catch(e){
+    return true;
+  }
+}
+
 function saveViewState(){
   try{
-    localStorage.setItem('tonga_view_v7', JSON.stringify({
+    localStorage.setItem('tonga_view_v8', JSON.stringify({
       q: $('q').value,
       tab: state.tab,
       results: state.results,
@@ -172,7 +266,7 @@ function saveViewState(){
 
 function restoreViewState(){
   try{
-    const s = JSON.parse(localStorage.getItem('tonga_view_v7')||'null');
+    const s = JSON.parse(localStorage.getItem('tonga_view_v8')||'null');
     if(!s) return;
     if(s.q) $('q').value = s.q;
     if(Array.isArray(s.results) && s.results.length) state.results = s.results;
@@ -260,7 +354,7 @@ async function doSearch(){
   if(!q) return;
   state.tab='search'; renderTabs();
 
-  const cacheKey = 'tonga_search_v9_' + q.toLowerCase();
+  const cacheKey = 'tonga_search_v10_' + q.toLowerCase() + '_' + (state.pin || '');
   try{
     const c = JSON.parse(localStorage.getItem(cacheKey)||'null');
     if(c && c.ts && (Date.now()-c.ts < 3600000) && Array.isArray(c.items) && c.items.length){
@@ -276,7 +370,12 @@ async function doSearch(){
   setStatus('buscando...');
 
   try{
-    const r = await fetch(`${API}/search?q=${encodeURIComponent(q)}&limit=15`);
+    const r = await fetch(withPin(`${API}/search?q=${encodeURIComponent(q)}&limit=15`));
+    if(r.status === 401){
+      handleUnauthorized();
+      $('content').innerHTML = '<div class="empty">Ingresá el PIN para buscar.</div>';
+      return;
+    }
     if(!r.ok) throw new Error('HTTP '+r.status);
     const d = await r.json();
     state.results = (d.items||[]).map(x=>({
@@ -442,7 +541,11 @@ function ensureRadioQueue(baseTrack){
       for(const q of queries){
         if(added >= 8) break;
         try{
-          const r = await fetch(`${API}/search?q=${encodeURIComponent(q)}&limit=15`);
+          const r = await fetch(withPin(`${API}/search?q=${encodeURIComponent(q)}&limit=15`));
+          if(r.status === 401){
+            handleUnauthorized();
+            break;
+          }
           if(!r.ok) continue;
           const d = await r.json();
           const items = (d.items || []).map(x=>({
@@ -585,7 +688,7 @@ function playCurrent(){
   $('seek').value = 0;
   setStatus('cargando audio...');
 
-  audio.src = `${API}/stream?video_id=${encodeURIComponent(t.videoId)}`;
+  audio.src = withPin(`${API}/stream?video_id=${encodeURIComponent(t.videoId)}`);
   audio.load();
   audio.play().then(()=>{
     state.playing = true;
@@ -757,18 +860,46 @@ audio.addEventListener('ended',()=>{
   else ensureRadioQueue(state.currentTrack).then(()=>{ if(state.queue.length>1) nextTrack(); });
 });
 
-audio.addEventListener('error',()=>{
+async function checkPinStillValid(){
+  if(!state.pinRequired) return true;
+  try{
+    const r = await fetch(`${API}/auth?pin=${encodeURIComponent(state.pin||'')}`);
+    const d = await r.json();
+    return !!(d && d.ok);
+  }catch(e){
+    return true;
+  }
+}
+
+audio.addEventListener('error', async ()=>{
   if(!audio.error || !state.currentTrack) return;
   if(state.retryLock) return;
+
+  const pinOk = await checkPinStillValid();
+  if(!pinOk){
+    handleUnauthorized();
+    try{ audio.pause(); }catch(e){}
+    return;
+  }
 
   if(state.retriedId !== state.currentTrack.videoId){
     state.retriedId = state.currentTrack.videoId;
     state.retryLock = true;
-    setStatus('reintentando...');
+    const pos = audio.currentTime || 0;
+    setStatus('reconectando...');
     setTimeout(()=>{
       state.retryLock = false;
-      playCurrent();
-    }, 1000);
+      const t = state.currentTrack;
+      if(!t) return;
+      audio.src = withPin(`${API}/stream?video_id=${encodeURIComponent(t.videoId)}&r=${Date.now()}`);
+      audio.load();
+      const onMeta = ()=>{
+        audio.removeEventListener('loadedmetadata', onMeta);
+        try{ if(pos > 0) audio.currentTime = pos; }catch(e){}
+        audio.play().catch(()=>{});
+      };
+      audio.addEventListener('loadedmetadata', onMeta);
+    }, 800);
     return;
   }
 
@@ -843,11 +974,16 @@ function renderTabs(){
   $('searchbar').style.display = state.tab==='search'?'flex':'none';
 }
 
+if('serviceWorker' in navigator){
+  window.addEventListener('load', ()=>{ navigator.serviceWorker.register('./sw.js').catch(()=>{}); });
+}
+
 restoreViewState();
 renderTabs();
 if(state.tab==='fav') renderFavs();
 else if(state.tab==='hist') renderHist();
 else if(state.results.length) renderSearch();
+checkAuthOnStart();
 </script>
 </body>
 </html>
