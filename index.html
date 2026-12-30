@@ -169,10 +169,12 @@ const state = {
 
 let lastPos = 0;
 let resumeAttempt = 0;
-let watchdogTimer = null;
-const preloader = new Audio();
-preloader.preload = 'auto';
-let preloadedVideoId = null;
+
+// Precarga del tema siguiente en memoria RAM (Blob temporal) para que al bloquear pase solo al terminar
+const nextBlobCache = new Map(); // videoId -> objectURL
+const nextBlobPromises = new Map();
+let currentBlobUrl = null;
+const MAX_NEXT_BLOBS = 2;
 
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 
@@ -197,15 +199,57 @@ function streamUrl(track, bustCache=false){
   return withPin(u);
 }
 
+function revokeCurrentBlob(){
+  if(currentBlobUrl){
+    try{ URL.revokeObjectURL(currentBlobUrl); }catch(e){}
+    currentBlobUrl = null;
+  }
+}
+
+function getNextPrefetchTrack(){
+  if(!state.queue.length) return null;
+  let nextIdx = state.idx + 1;
+  if(nextIdx >= state.queue.length) return null;
+  return state.queue[nextIdx];
+}
+
+function prefetchNextBlob(){
+  const next = getNextPrefetchTrack();
+  if(!next || !next.videoId) return;
+  const id = next.videoId;
+  if(nextBlobCache.has(id) || nextBlobPromises.has(id)) return;
+
+  const p = (async () => {
+    try{
+      const r = await fetch(streamUrl(next, false));
+      if(!r.ok) return null;
+      const blob = await r.blob();
+      if(!blob || blob.size < 1000) return null;
+      const url = URL.createObjectURL(blob);
+      if(nextBlobCache.size >= MAX_NEXT_BLOBS){
+        const firstKey = nextBlobCache.keys().next().value;
+        const oldUrl = nextBlobCache.get(firstKey);
+        nextBlobCache.delete(firstKey);
+        try{ URL.revokeObjectURL(oldUrl); }catch(e){}
+      }
+      nextBlobCache.set(id, url);
+      return url;
+    }catch(e){
+      return null;
+    }finally{
+      nextBlobPromises.delete(id);
+    }
+  })();
+
+  nextBlobPromises.set(id, p);
+}
+
 function showPinGate(msg){
   $('pinGate').classList.remove('hidden');
   $('pinMsg').textContent = msg || 'Ingresá el PIN para continuar';
   setTimeout(()=>{ try{$('pinInput').focus();}catch(e){} }, 150);
 }
-
-function hidePinGate(){
-  $('pinGate').classList.add('hidden');
-}
+function hidePinGate(){ $('pinGate').classList.add('hidden'); }
 
 function handleUnauthorized(){
   state.pin = '';
@@ -216,10 +260,7 @@ function handleUnauthorized(){
 
 async function submitPin(){
   const val = $('pinInput').value.trim();
-  if(!val){
-    $('pinMsg').textContent = 'Escribí el PIN';
-    return;
-  }
+  if(!val){ $('pinMsg').textContent = 'Escribí el PIN'; return; }
   try{
     const r = await fetch(`${API}/auth?pin=${encodeURIComponent(val)}`);
     const d = await r.json();
@@ -244,30 +285,19 @@ async function checkAuthOnStart(){
     const r = await fetch(`${API}/status`);
     const d = await r.json();
     state.pinRequired = !!d.pin_required;
-    if(!state.pinRequired){
-      hidePinGate();
-      return true;
-    }
-    if(!state.pin){
-      showPinGate('Ingresá el PIN para continuar');
-      return false;
-    }
+    if(!state.pinRequired){ hidePinGate(); return true; }
+    if(!state.pin){ showPinGate('Ingresá el PIN para continuar'); return false; }
     const ar = await fetch(`${API}/auth?pin=${encodeURIComponent(state.pin)}`);
     const ad = await ar.json();
-    if(ad && ad.ok){
-      hidePinGate();
-      return true;
-    }
+    if(ad && ad.ok){ hidePinGate(); return true; }
     handleUnauthorized();
     return false;
-  }catch(e){
-    return true;
-  }
+  }catch(e){ return true; }
 }
 
 function saveViewState(){
   try{
-    localStorage.setItem('tonga_view_v10', JSON.stringify({
+    localStorage.setItem('tonga_view_v11', JSON.stringify({
       q: $('q').value,
       tab: state.tab,
       results: state.results,
@@ -280,7 +310,7 @@ function saveViewState(){
 
 function restoreViewState(){
   try{
-    const s = JSON.parse(localStorage.getItem('tonga_view_v10')||'null');
+    const s = JSON.parse(localStorage.getItem('tonga_view_v11')||'null');
     if(!s) return;
     if(s.q) $('q').value = s.q;
     if(Array.isArray(s.results) && s.results.length) state.results = s.results;
@@ -368,7 +398,7 @@ async function doSearch(){
   if(!q) return;
   state.tab='search'; renderTabs();
 
-  const cacheKey = 'tonga_search_v12_' + q.toLowerCase() + '_' + (state.pin || '');
+  const cacheKey = 'tonga_search_v13_' + q.toLowerCase() + '_' + (state.pin || '');
   try{
     const c = JSON.parse(localStorage.getItem(cacheKey)||'null');
     if(c && c.ts && (Date.now()-c.ts < 3600000) && Array.isArray(c.items) && c.items.length){
@@ -557,10 +587,7 @@ function ensureRadioQueue(baseTrack){
         if(added >= 8) break;
         try{
           const r = await fetch(withPin(`${API}/search?q=${encodeURIComponent(q)}&limit=15`));
-          if(r.status === 401){
-            handleUnauthorized();
-            break;
-          }
+          if(r.status === 401){ handleUnauthorized(); break; }
           if(!r.ok) continue;
           const d = await r.json();
           const items = (d.items || []).map(x=>({
@@ -578,11 +605,8 @@ function ensureRadioQueue(baseTrack){
         }catch(e){}
       }
 
-      if(added > 0){
-        setStatus('radio +' + added + ' temas');
-      }else{
-        setStatus('reproduciendo');
-      }
+      if(added > 0){ setStatus('radio +' + added + ' temas'); }
+      else { setStatus('reproduciendo'); }
     }finally{
       state.radioLoading = false;
       state.radioPromise = null;
@@ -592,23 +616,7 @@ function ensureRadioQueue(baseTrack){
   return state.radioPromise;
 }
 
-// ===== PRECARGA DEL SIGUIENTE TEMA (resuelve el redirect 302 de antemano) =====
-function preloadNextTrack(){
-  if(!state.queue.length) return;
-  const nextIdx = state.idx + 1;
-  if(nextIdx >= state.queue.length) return;
-  const next = state.queue[nextIdx];
-  if(!next || !next.videoId) return;
-  if(preloadedVideoId === next.videoId) return;
-
-  preloadedVideoId = next.videoId;
-  try{
-    preloader.src = streamUrl(next, false);
-    preloader.load();
-  }catch(e){}
-}
-
-// ===== MEDIA SESSION (PANTALLA BLOQUEADA) =====
+// ===== MEDIA SESSION =====
 function absUrl(u){
   if(!u) return DEFAULT_ART;
   try{ return new URL(u, location.href).href; }catch(e){ return DEFAULT_ART; }
@@ -635,9 +643,7 @@ function updateMediaSessionMetadata(t){
 
 function updateMediaSessionState(){
   if(!('mediaSession' in navigator)) return;
-  try{
-    navigator.mediaSession.playbackState = state.playing ? 'playing' : 'paused';
-  }catch(e){}
+  try{ navigator.mediaSession.playbackState = state.playing ? 'playing' : 'paused'; }catch(e){}
 }
 
 function updatePositionState(){
@@ -654,17 +660,13 @@ function updatePositionState(){
 
 function setupMediaSession(){
   if(!('mediaSession' in navigator)) return;
-
   const safeSet = (action, handler) => {
     try{ navigator.mediaSession.setActionHandler(action, handler); }catch(e){}
   };
 
   safeSet('play', () => {
     state.userPaused = false;
-    if(!audio.src && state.currentTrack){
-      playCurrent();
-      return;
-    }
+    if(!audio.src && state.currentTrack){ playCurrent(); return; }
     audio.play().then(()=>{
       state.playing=true; updatePlayUI();
       if(state.currentTrack) updateMediaSessionMetadata(state.currentTrack);
@@ -706,35 +708,10 @@ function setupMediaSession(){
 
 setupMediaSession();
 
-// ===== WATCHDOG: si queda pausado sin que el usuario haya pausado, reintenta play() solo =====
-function startPlayWatchdog(){
-  if(watchdogTimer){
-    clearInterval(watchdogTimer);
-    watchdogTimer = null;
-  }
-  let tries = 0;
-  watchdogTimer = setInterval(()=>{
-    tries++;
-    if(state.userPaused || !state.currentTrack){
-      clearInterval(watchdogTimer);
-      watchdogTimer = null;
-      return;
-    }
-    if(tries > 12){
-      clearInterval(watchdogTimer);
-      watchdogTimer = null;
-      return;
-    }
-    if(audio.paused && state.playing){
-      audio.play().catch(()=>{});
-    }
-  }, 1000);
-}
-
-function stopPlayWatchdog(){
-  if(watchdogTimer){
-    clearInterval(watchdogTimer);
-    watchdogTimer = null;
+function tryPlayIfNeeded(){
+  if(state.userPaused || !state.currentTrack || !audio.src) return;
+  if(audio.paused && state.playing){
+    audio.play().catch(()=>{});
   }
 }
 
@@ -755,8 +732,17 @@ function playCurrent(){
   lastPos = 0;
   setStatus('cargando audio...');
 
-  audio.src = streamUrl(t, true);
-  audio.load();
+  revokeCurrentBlob();
+  let src;
+  if(nextBlobCache.has(t.videoId)){
+    src = nextBlobCache.get(t.videoId);
+    nextBlobCache.delete(t.videoId);
+    currentBlobUrl = src;
+  }else{
+    src = streamUrl(t, true);
+  }
+
+  audio.src = src;
 
   audio.play().then(()=>{
     if(myToken !== state.loadToken) return;
@@ -767,11 +753,9 @@ function playCurrent(){
     addHist(t);
     openPlayer();
     saveViewState();
-    startPlayWatchdog();
 
-    setTimeout(()=>{
-      preloadNextTrack();
-    }, 1500);
+    // Precargar el siguiente en memoria RAM para que al bloquear pase solo al terminar
+    setTimeout(()=>{ prefetchNextBlob(); }, 1200);
 
     if(state.idx >= state.queue.length - 2){
       ensureRadioQueue(t);
@@ -784,7 +768,6 @@ function playCurrent(){
       state.playing = false; updatePlayUI();
     }else{
       setStatus('cargando...');
-      startPlayWatchdog();
     }
   });
 }
@@ -793,7 +776,7 @@ function autoSkip(msg){
   if(state.skipLock) return;
   state.skipLock = true;
   setStatus(msg || 'saltando...');
-  setTimeout(()=>{
+  const run = ()=>{
     state.skipLock = false;
     if(state.queue.length > 1) nextTrack();
     else {
@@ -802,7 +785,10 @@ function autoSkip(msg){
         else { state.playing = false; updatePlayUI(); }
       });
     }
-  }, 1200);
+  };
+  // En segundo plano los timers pueden congelarse; si el documento está oculto, saltar ya mismo
+  if(document.hidden) run();
+  else setTimeout(run, 1000);
 }
 
 function togglePlay(){
@@ -814,10 +800,8 @@ function togglePlay(){
     state.userPaused = false;
     audio.play().catch(()=>{});
     state.playing=true;
-    startPlayWatchdog();
   } else {
     state.userPaused = true;
-    stopPlayWatchdog();
     audio.pause();
     state.playing=false;
   }
@@ -830,7 +814,7 @@ function updatePlayUI(){
   updateMediaSessionState();
 }
 
-function nextTrack(){
+function advanceToNext(allowRadio=true){
   if(!state.queue.length && state.currentTrack){
     state.queue = [state.currentTrack];
     state.idx = 0;
@@ -853,6 +837,10 @@ function nextTrack(){
     return;
   }
 
+  if(!allowRadio){
+    state.idx = 0; lastPos = 0; playCurrent(); return;
+  }
+
   setStatus('buscando más parecidos...');
   ensureRadioQueue(state.currentTrack).then(()=>{
     if(state.idx < state.queue.length - 1){
@@ -870,11 +858,13 @@ function nextTrack(){
       lastPos = 0;
       playCurrent();
     }else{
-      state.idx = 0;
-      lastPos = 0;
-      playCurrent();
+      state.idx = 0; lastPos = 0; playCurrent();
     }
   });
+}
+
+function nextTrack(){
+  advanceToNext(true);
 }
 
 function prevTrack(){
@@ -921,12 +911,6 @@ audio.addEventListener('loadedmetadata',()=>{
   updatePositionState();
 });
 
-audio.addEventListener('canplay',()=>{
-  if(!state.userPaused && state.playing && audio.paused){
-    audio.play().catch(()=>{});
-  }
-});
-
 audio.addEventListener('durationchange',()=>{
   $('dur').textContent = fmtTime(getTrackDuration());
   updatePositionState();
@@ -936,26 +920,48 @@ audio.addEventListener('playing',()=>{
   state.playing=true; updatePlayUI(); setStatus('reproduciendo');
   if(state.currentTrack) updateMediaSessionMetadata(state.currentTrack);
   updateMediaSessionState();
+  // Precargar siguiente si todavía no se hizo
+  prefetchNextBlob();
 });
 
+// ===== CAMBIO DE TEMA AL TERMINAR: SIN setTimeout (funciona con pantalla bloqueada) =====
 audio.addEventListener('ended',()=>{
-  stopPlayWatchdog();
   if(state.repeat===2){ audio.currentTime=0; audio.play(); return; }
 
-  // Pequeña pausa para que Android libere/recupere el foco de audio
-  setTimeout(()=>{
-    if(state.idx >= state.queue.length - 2){
-      ensureRadioQueue(state.currentTrack).then(()=>{
-        if(state.queue.length > 1) nextTrack();
-        else { state.playing=false; updatePlayUI(); }
-      });
-      return;
+  // Si está en los últimos 2 temas, intenta sumar radio antes
+  if(state.idx >= state.queue.length - 2 && !state.radioPromise){
+    // Si ya hay un próximo en cola, avanza igual; la radio se suma en paralelo
+    if(state.idx < state.queue.length - 1){
+      advanceToNext(true);
+    }else{
+      ensureRadioQueue(state.currentTrack).then(()=>{ advanceToNext(true); });
+      // Si falla o tarda, arranca igual desde el inicio de la lista o favoritos
+      if(state.results.length > 1){
+        state.queue = state.results.slice();
+      }else if(state.favs.length > 1){
+        state.queue = state.favs.slice();
+      }
+      if(state.queue.length > 1){
+        // Dejamos que el advanceToNext(true) siga cuando termine la radio, pero como respaldo inmediato no forzamos otro play
+      }
     }
+    return;
+  }
 
-    if(state.queue.length > 1) nextTrack();
-    else ensureRadioQueue(state.currentTrack).then(()=>{ if(state.queue.length>1) nextTrack(); });
-  }, 180);
+  if(state.queue.length > 1) advanceToNext(false);
+  else advanceToNext(true);
 });
+
+// Reanudación inmediata por eventos (no depende de timers que Android congela)
+audio.addEventListener('pause', ()=>{
+  if(document.hidden || state.userPaused || !state.playing) return;
+  // Android pudo pausar por cambio de foco/notificación: reintentar enseguida
+  audio.play().catch(()=>{});
+});
+audio.addEventListener('stalled', tryPlayIfNeeded);
+audio.addEventListener('canplay', tryPlayIfNeeded);
+audio.addEventListener('loadeddata', tryPlayIfNeeded);
+audio.addEventListener('waiting', tryPlayIfNeeded);
 
 async function checkPinStillValid(){
   if(!state.pinRequired) return true;
@@ -963,9 +969,7 @@ async function checkPinStillValid(){
     const r = await fetch(`${API}/auth?pin=${encodeURIComponent(state.pin||'')}`);
     const d = await r.json();
     return !!(d && d.ok);
-  }catch(e){
-    return true;
-  }
+  }catch(e){ return true; }
 }
 
 audio.addEventListener('error', async ()=>{
@@ -984,20 +988,17 @@ audio.addEventListener('error', async ()=>{
     state.retryLock = true;
     const pos = lastPos || audio.currentTime || 0;
     setStatus('reconectando...');
-    setTimeout(()=>{
+    const t = state.currentTrack;
+    if(!t) return;
+    audio.src = streamUrl(t, true);
+    audio.load();
+    const onMeta = ()=>{
+      audio.removeEventListener('loadedmetadata', onMeta);
+      try{ if(pos > 0) audio.currentTime = pos; }catch(e){}
+      audio.play().catch(()=>{});
       state.retryLock = false;
-      const t = state.currentTrack;
-      if(!t) return;
-      audio.src = streamUrl(t, true);
-      audio.load();
-      const onMeta = ()=>{
-        audio.removeEventListener('loadedmetadata', onMeta);
-        try{ if(pos > 0) audio.currentTime = pos; }catch(e){}
-        audio.play().catch(()=>{});
-        startPlayWatchdog();
-      };
-      audio.addEventListener('loadedmetadata', onMeta);
-    }, 800);
+    };
+    audio.addEventListener('loadedmetadata', onMeta);
     return;
   }
 
@@ -1019,29 +1020,21 @@ function tryResumeOnVisible(){
         audio.removeEventListener('loadedmetadata', onMeta);
         try{ if(pos > 0) audio.currentTime = pos; }catch(e){}
         audio.play().catch(()=>{});
-        startPlayWatchdog();
       };
       audio.addEventListener('loadedmetadata', onMeta);
     }else{
       audio.play().catch(()=>{});
-      startPlayWatchdog();
     }
   }
 }
 
 document.addEventListener('visibilitychange', ()=>{
-  if(document.hidden){
-    resumeAttempt = 0;
-    return;
-  }
+  if(document.hidden){ resumeAttempt = 0; return; }
   tryResumeOnVisible();
   resumeAttempt = 0;
   const timer = setInterval(()=>{
     resumeAttempt++;
-    if(document.hidden || resumeAttempt > 4){
-      clearInterval(timer);
-      return;
-    }
+    if(document.hidden || resumeAttempt > 4){ clearInterval(timer); return; }
     tryResumeOnVisible();
   }, 700);
 });
