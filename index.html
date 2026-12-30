@@ -126,7 +126,7 @@
   </div>
 </div>
 
-<audio id="audio" preload="metadata" playsinline></audio>
+<audio id="audio" preload="none" playsinline></audio>
 
 <script>
 const API = 'https://tonga-music.onrender.com';
@@ -140,7 +140,7 @@ const state = {
   hist: JSON.parse(localStorage.getItem('tonga_hist')||'[]'),
   results:[], currentTrack:null, skipLock:false,
   radioLoading:false, radioLastId:null, radioPromise:null,
-  playedIds: new Set()
+  playedIds:new Set(), retriedId:null, retryLock:false
 };
 
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
@@ -154,6 +154,36 @@ function fmtTime(sec){
 }
 
 function setStatus(t){$('statusTag').textContent=t}
+
+function saveViewState(){
+  try{
+    localStorage.setItem('tonga_view_v4', JSON.stringify({
+      q: $('q').value,
+      tab: state.tab,
+      results: state.results,
+      queue: state.queue,
+      idx: state.idx,
+      currentTrack: state.currentTrack
+    }));
+  }catch(e){}
+}
+
+function restoreViewState(){
+  try{
+    const s = JSON.parse(localStorage.getItem('tonga_view_v4')||'null');
+    if(!s) return;
+    if(s.q) $('q').value = s.q;
+    if(Array.isArray(s.results) && s.results.length) state.results = s.results;
+    if(Array.isArray(s.queue) && s.queue.length) state.queue = s.queue;
+    if(typeof s.idx === 'number') state.idx = s.idx;
+    if(s.tab) state.tab = s.tab;
+    if(s.currentTrack){
+      state.currentTrack = s.currentTrack;
+      updatePlayerUI(s.currentTrack);
+      updateMediaSessionMetadata(s.currentTrack);
+    }
+  }catch(e){}
+}
 
 function getList(){
   if(state.tab==='fav') return state.favs;
@@ -228,12 +258,13 @@ async function doSearch(){
   if(!q) return;
   state.tab='search'; renderTabs();
 
-  const cacheKey = 'tonga_search_v5_' + q.toLowerCase();
+  const cacheKey = 'tonga_search_' + q.toLowerCase();
   try{
     const c = JSON.parse(localStorage.getItem(cacheKey)||'null');
     if(c && c.ts && (Date.now()-c.ts < 3600000) && Array.isArray(c.items) && c.items.length){
       state.results = c.items;
       renderSearch();
+      saveViewState();
       setStatus('caché ⚡');
       return;
     }
@@ -243,7 +274,7 @@ async function doSearch(){
   setStatus('buscando...');
 
   try{
-    const r = await fetch(`${API}/search?q=${encodeURIComponent(q)}&limit=20`);
+    const r = await fetch(`${API}/search?q=${encodeURIComponent(q)}&limit=15`);
     if(!r.ok) throw new Error('HTTP '+r.status);
     const d = await r.json();
     state.results = (d.items||[]).map(x=>({
@@ -252,6 +283,7 @@ async function doSearch(){
     }));
     try{ localStorage.setItem(cacheKey, JSON.stringify({ts:Date.now(), items:state.results})); }catch(e){}
     renderSearch();
+    saveViewState();
     setStatus(state.results.length + ' temas');
   }catch(e){
     $('content').innerHTML = `<div class="empty">No se pudo buscar.<br><span style="font-size:12px">${esc(e.message)}</span></div>`;
@@ -308,19 +340,21 @@ function playAt(i){
   state.queue = list.slice();
   state.idx = i;
   state.skipLock = false;
+  state.retriedId = null;
   playCurrent();
+  saveViewState();
 }
 
-function getDisplayDuration(){
+function getTrackDuration(){
+  if(isFinite(audio.duration) && audio.duration > 0) return audio.duration;
   if(state.currentTrack){
     const d = Number(state.currentTrack.duration);
     if(isFinite(d) && d > 0) return d;
   }
-  if(isFinite(audio.duration) && audio.duration > 0) return audio.duration;
   return 0;
 }
 
-// ===== RADAR DE ESTILOS =====
+// ===== RADIO AUTOMÁTICA + MISMO ESTILO =====
 const GENRE_RADIOS = [
   {
     test: /nueva luna|damas gratis|pibes chorros|amar azul|charros|leo mattioli|rafaga|ráfaga|el dipy|huguito|mario pereyra|jorge rojas|cumbia|villera|santiagueña|tropical|cuarteto|rodrigo|mona jimenez|ulises bueno|ticher/i,
@@ -351,23 +385,23 @@ function pickRandom(arr, n){
 
 function buildRadioQueries(t){
   const qs = [];
-  const rawArtist = (t.artist || '').replace(/oficial|official|topic|canal/ig,'').trim();
-  const rawTitle = (t.title || '').replace(/\(.*?\)|\[.*?\]|official|video|lyrics|letra|en vivo|remix/ig,' ').trim();
-  const corpus = (rawArtist + ' ' + rawTitle).toLowerCase();
+  const artist = (t.artist || '').replace(/oficial|official|topic|canal/ig,'').trim();
+  const title = (t.title || '').replace(/\(.*?\)|\[.*?\]|official|video|lyrics|letra|en vivo|remix/ig,' ').trim();
+  const corpus = (artist + ' ' + title).toLowerCase();
 
   const genre = GENRE_RADIOS.find(g => g.test.test(corpus));
   if(genre){
-    const otherArtists = genre.artists.filter(a => !rawArtist.toLowerCase().includes(a.toLowerCase()));
-    pickRandom(otherArtists, 3).forEach(a => qs.push(a));
+    const others = genre.artists.filter(a => !artist.toLowerCase().includes(a.toLowerCase()));
+    pickRandom(others, 3).forEach(a => qs.push(a));
     pickRandom(genre.keywords, 2).forEach(k => qs.push(k));
   }
 
-  if(rawArtist && rawArtist.toLowerCase() !== 'soundcloud' && rawArtist.length > 2){
-    qs.push(rawArtist + ' mix');
-    qs.push(rawArtist);
+  if(artist && artist.toLowerCase() !== 'soundcloud' && artist.length > 2){
+    qs.push(artist + ' mix');
+    qs.push(artist);
   }
 
-  const words = rawTitle
+  const words = title
     .split(/[\s\-\|,.\/x]+/)
     .map(w=>w.trim())
     .filter(w => w.length > 3 && !/^\d+$/.test(w));
@@ -377,7 +411,7 @@ function buildRadioQueries(t){
   }
 
   if(!qs.length){
-    qs.push('cumbia mix', 'rock nacional', 'enganchados', 'música variada');
+    qs.push('cumbia mix', 'rock nacional', 'enganchados');
   }
 
   return [...new Set(qs)].filter(Boolean);
@@ -403,9 +437,9 @@ function ensureRadioQueue(baseTrack){
       let added = 0;
 
       for(const q of queries){
-        if(added >= 10) break;
+        if(added >= 8) break;
         try{
-          const r = await fetch(`${API}/search?q=${encodeURIComponent(q)}&limit=20`);
+          const r = await fetch(`${API}/search?q=${encodeURIComponent(q)}&limit=15`);
           if(!r.ok) continue;
           const d = await r.json();
           const items = (d.items || []).map(x=>({
@@ -414,7 +448,7 @@ function ensureRadioQueue(baseTrack){
           })).sort(()=>Math.random()-0.5);
 
           for(const it of items){
-            if(added >= 10) break;
+            if(added >= 8) break;
             if(!it.videoId || existingIds.has(it.videoId)) continue;
             existingIds.add(it.videoId);
             state.queue.push(it);
@@ -437,7 +471,7 @@ function ensureRadioQueue(baseTrack){
   return state.radioPromise;
 }
 
-// ===== MEDIA SESSION =====
+// ===== MEDIA SESSION (PANTALLA BLOQUEADA) =====
 function absUrl(u){
   if(!u) return DEFAULT_ART;
   try{ return new URL(u, location.href).href; }catch(e){ return DEFAULT_ART; }
@@ -447,18 +481,24 @@ function updateMediaSessionMetadata(t){
   if(!('mediaSession' in navigator) || !t) return;
   try{
     const cover = absUrl(t.thumb || DEFAULT_ART);
-    const artwork = [
-      { src: cover, sizes: '96x96', type: 'image/jpeg' },
-      { src: cover, sizes: '256x256', type: 'image/jpeg' },
-      { src: cover, sizes: '512x512', type: 'image/jpeg' }
-    ];
     navigator.mediaSession.metadata = new MediaMetadata({
       title: t.title || 'TONGA MUSIC',
       artist: t.artist || 'TONGA MUSIC',
       album: 'TONGA MUSIC',
-      artwork
+      artwork: [
+        { src: cover, sizes: '96x96', type: 'image/jpeg' },
+        { src: cover, sizes: '256x256', type: 'image/jpeg' },
+        { src: cover, sizes: '512x512', type: 'image/jpeg' }
+      ]
     });
     document.title = `${t.title || 'TONGA MUSIC'} · ${t.artist || ''}`;
+  }catch(e){}
+}
+
+function updateMediaSessionState(){
+  if(!('mediaSession' in navigator)) return;
+  try{
+    navigator.mediaSession.playbackState = state.playing ? 'playing' : 'paused';
   }catch(e){}
 }
 
@@ -474,13 +514,6 @@ function updatePositionState(){
   }catch(e){}
 }
 
-function updateMediaSessionState(){
-  if(!('mediaSession' in navigator)) return;
-  try{
-    navigator.mediaSession.playbackState = state.playing ? 'playing' : 'paused';
-  }catch(e){}
-}
-
 function setupMediaSession(){
   if(!('mediaSession' in navigator)) return;
 
@@ -489,6 +522,10 @@ function setupMediaSession(){
   };
 
   safeSet('play', () => {
+    if(!audio.src && state.currentTrack){
+      playCurrent();
+      return;
+    }
     audio.play().then(()=>{
       state.playing=true; updatePlayUI();
       if(state.currentTrack) updateMediaSessionMetadata(state.currentTrack);
@@ -501,34 +538,27 @@ function setupMediaSession(){
     updatePlayUI();
   });
 
-  safeSet('stop', () => {
-    audio.pause();
-    audio.currentTime = 0;
-    state.playing=false;
-    updatePlayUI();
-  });
-
   safeSet('previoustrack', () => prevTrack());
   safeSet('nexttrack', () => nextTrack());
 
-  safeSet('seekbackward', (details) => {
+  safeSet('seekbackward', (d) => {
     if(!isFinite(audio.duration) || audio.duration <= 0) return;
-    const offset = (details && details.seekOffset) || 10;
-    audio.currentTime = Math.max(0, audio.currentTime - offset);
+    const off = (d && d.seekOffset) || 10;
+    audio.currentTime = Math.max(0, audio.currentTime - off);
     updatePositionState();
   });
 
-  safeSet('seekforward', (details) => {
+  safeSet('seekforward', (d) => {
     if(!isFinite(audio.duration) || audio.duration <= 0) return;
-    const offset = (details && details.seekOffset) || 10;
-    audio.currentTime = Math.min(audio.duration, audio.currentTime + offset);
+    const off = (d && d.seekOffset) || 10;
+    audio.currentTime = Math.min(audio.duration, audio.currentTime + off);
     updatePositionState();
   });
 
-  safeSet('seekto', (details) => {
+  safeSet('seekto', (d) => {
     if(!isFinite(audio.duration) || audio.duration <= 0) return;
-    if(details && details.seekTime != null){
-      audio.currentTime = details.seekTime;
+    if(d && d.seekTime != null){
+      audio.currentTime = d.seekTime;
       updatePositionState();
     }
   });
@@ -537,7 +567,7 @@ function setupMediaSession(){
 setupMediaSession();
 
 function playCurrent(){
-  const t = state.queue[state.idx];
+  const t = state.queue[state.idx] || state.currentTrack;
   if(!t) return;
   state.currentTrack = t;
   state.playedIds.add(t.videoId);
@@ -546,7 +576,7 @@ function playCurrent(){
   $('cur').textContent = '0:00';
   $('dur').textContent = fmtTime(t.duration || 0);
   $('seek').value = 0;
-  setStatus('cargando tema...');
+  setStatus('cargando audio...');
 
   audio.src = `${API}/stream?video_id=${encodeURIComponent(t.videoId)}`;
   audio.load();
@@ -557,6 +587,7 @@ function playCurrent(){
     setStatus('reproduciendo');
     addHist(t);
     openPlayer();
+    saveViewState();
 
     if(state.idx >= state.queue.length - 2){
       ensureRadioQueue(t);
@@ -585,11 +616,14 @@ function autoSkip(msg){
         else { state.playing = false; updatePlayUI(); }
       });
     }
-  }, 2200);
+  }, 1200);
 }
 
 function togglePlay(){
-  if(!audio.src) return;
+  if(!audio.src){
+    if(state.currentTrack) playCurrent();
+    return;
+  }
   if(audio.paused){
     audio.play().catch(()=>{});
     state.playing=true;
@@ -607,6 +641,10 @@ function updatePlayUI(){
 }
 
 function nextTrack(){
+  if(!state.queue.length && state.currentTrack){
+    state.queue = [state.currentTrack];
+    state.idx = 0;
+  }
   if(!state.queue.length) return;
 
   if(state.shuffle && state.queue.length > 1){
@@ -623,7 +661,7 @@ function nextTrack(){
     return;
   }
 
-  setStatus('buscando más del mismo estilo...');
+  setStatus('buscando más parecidos...');
   ensureRadioQueue(state.currentTrack).then(()=>{
     if(state.idx < state.queue.length - 1){
       state.idx++;
@@ -668,24 +706,24 @@ function cycleRepeat(){
 }
 
 audio.addEventListener('timeupdate',()=>{
-  const displayDur = getDisplayDuration();
+  const total = getTrackDuration();
   $('cur').textContent = fmtTime(audio.currentTime);
-  $('dur').textContent = fmtTime(displayDur);
-  if(isFinite(audio.duration) && audio.duration > 0){
-    $('seek').value = Math.min(1000, (audio.currentTime / audio.duration) * 1000);
+  $('dur').textContent = fmtTime(total);
+  if(total > 0){
+    $('seek').value = Math.min(1000, (audio.currentTime / total) * 1000);
     updatePositionState();
   }
 });
 
 audio.addEventListener('loadedmetadata',()=>{
   state.playing=true; updatePlayUI(); setStatus('reproduciendo');
-  $('dur').textContent = fmtTime(getDisplayDuration());
+  $('dur').textContent = fmtTime(getTrackDuration());
   if(state.currentTrack) updateMediaSessionMetadata(state.currentTrack);
   updatePositionState();
 });
 
 audio.addEventListener('durationchange',()=>{
-  $('dur').textContent = fmtTime(getDisplayDuration());
+  $('dur').textContent = fmtTime(getTrackDuration());
   updatePositionState();
 });
 
@@ -711,9 +749,21 @@ audio.addEventListener('ended',()=>{
 });
 
 audio.addEventListener('error',()=>{
-  if(audio.error && (audio.error.code === 3 || audio.error.code === 4)){
-    autoSkip('No disponible, saltando...');
+  if(!audio.error || !state.currentTrack) return;
+  if(state.retryLock) return;
+
+  if(state.retriedId !== state.currentTrack.videoId){
+    state.retriedId = state.currentTrack.videoId;
+    state.retryLock = true;
+    setStatus('reintentando...');
+    setTimeout(()=>{
+      state.retryLock = false;
+      playCurrent();
+    }, 1000);
+    return;
   }
+
+  autoSkip('Audio no disponible, saltando...');
 });
 
 function updatePlayerUI(t){
@@ -769,6 +819,7 @@ function setTab(tab){
   else if(tab==='hist') renderHist();
   else if(state.results.length) renderSearch();
   else $('content').innerHTML='<div class="empty">Escribí un <b>artista</b> y tocá Buscar.</div>';
+  saveViewState();
 }
 function renderTabs(){
   $('tabSearch').classList.toggle('on',state.tab==='search');
@@ -777,7 +828,11 @@ function renderTabs(){
   $('searchbar').style.display = state.tab==='search'?'flex':'none';
 }
 
+restoreViewState();
 renderTabs();
+if(state.tab==='fav') renderFavs();
+else if(state.tab==='hist') renderHist();
+else if(state.results.length) renderSearch();
 </script>
 </body>
 </html>
