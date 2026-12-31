@@ -155,6 +155,8 @@ const $ = id => document.getElementById(id);
 const audio = $('audio');
 const DEFAULT_ART = new URL('icon-512.png', location.href).href;
 
+const isAndroidApp = (typeof window.AndroidPlayer !== 'undefined');
+
 const state = {
   tab:'search', queue:[], idx:-1, playing:false, userPaused:false, shuffle:false, repeat:0,
   favs: JSON.parse(localStorage.getItem('tonga_favs')||'[]'),
@@ -615,6 +617,13 @@ function setupMediaSession(){
 
   safeSet('play', () => {
     state.userPaused = false;
+    if(isAndroidApp){
+      if(state.currentTrack){
+        window.AndroidPlayer.play(streamUrl(state.currentTrack, true), state.currentTrack.title || '', state.currentTrack.artist || '', state.currentTrack.thumb || '');
+        state.playing = true; updatePlayUI();
+      }
+      return;
+    }
     if(!audio.src && state.currentTrack){ playCurrent(); return; }
     audio.play().then(()=>{
       state.playing=true; updatePlayUI();
@@ -624,6 +633,11 @@ function setupMediaSession(){
 
   safeSet('pause', () => {
     state.userPaused = true;
+    if(isAndroidApp){
+      window.AndroidPlayer.pause();
+      state.playing=false; updatePlayUI();
+      return;
+    }
     audio.pause();
     state.playing=false;
     updatePlayUI();
@@ -633,6 +647,7 @@ function setupMediaSession(){
   safeSet('nexttrack', () => nextTrack());
 
   safeSet('seekbackward', (d) => {
+    if(isAndroidApp) return;
     if(!isFinite(audio.duration) || audio.duration <= 0) return;
     const off = (d && d.seekOffset) || 10;
     audio.currentTime = Math.max(0, audio.currentTime - off);
@@ -640,6 +655,7 @@ function setupMediaSession(){
   });
 
   safeSet('seekforward', (d) => {
+    if(isAndroidApp) return;
     if(!isFinite(audio.duration) || audio.duration <= 0) return;
     const off = (d && d.seekOffset) || 10;
     audio.currentTime = Math.min(audio.duration, audio.currentTime + off);
@@ -647,6 +663,7 @@ function setupMediaSession(){
   });
 
   safeSet('seekto', (d) => {
+    if(isAndroidApp) return;
     if(!isFinite(audio.duration) || audio.duration <= 0) return;
     if(d && d.seekTime != null){
       audio.currentTime = d.seekTime;
@@ -673,6 +690,22 @@ function playCurrent(){
   $('seek').value = 0;
   lastPos = 0;
   setStatus('cargando audio...');
+
+  if(isAndroidApp){
+    try{
+      window.AndroidPlayer.play(streamUrl(t, true), t.title || '', t.artist || '', t.thumb || '');
+      state.playing = true;
+      updatePlayUI();
+      setStatus('reproduciendo');
+      addHist(t);
+      openPlayer();
+      saveViewState();
+      if(state.idx >= state.queue.length - 2){ ensureRadioQueue(t); }
+    }catch(e){
+      setStatus('error');
+    }
+    return;
+  }
 
   audio.src = streamUrl(t, true);
   audio.load();
@@ -726,6 +759,20 @@ function autoSkip(msg){
 }
 
 function togglePlay(){
+  if(isAndroidApp){
+    if(state.playing){
+      window.AndroidPlayer.pause();
+      state.playing = false;
+    }else{
+      if(state.currentTrack){
+        window.AndroidPlayer.play(streamUrl(state.currentTrack, true), state.currentTrack.title || '', state.currentTrack.artist || '', state.currentTrack.thumb || '');
+        state.playing = true;
+      }
+    }
+    updatePlayUI();
+    return;
+  }
+
   if(!audio.src){
     if(state.currentTrack) playCurrent();
     return;
@@ -801,13 +848,14 @@ function nextTrack(){ advanceToNext(true); }
 
 function prevTrack(){
   if(!state.queue.length) return;
-  if(audio.currentTime>3){ audio.currentTime=0; lastPos = 0; return; }
+  if(!isAndroidApp && audio.currentTime>3){ audio.currentTime=0; lastPos = 0; return; }
   state.idx = (state.idx - 1 + state.queue.length) % state.queue.length;
   lastPos = 0;
   playCurrent();
 }
 
 function seekTo(v){
+  if(isAndroidApp) return;
   if(isFinite(audio.duration) && audio.duration > 0){
     audio.currentTime = (v/1000)*audio.duration;
     lastPos = audio.currentTime;
@@ -826,6 +874,7 @@ function cycleRepeat(){
 }
 
 audio.addEventListener('timeupdate',()=>{
+  if(isAndroidApp) return;
   lastPos = audio.currentTime || 0;
   const total = getTrackDuration();
   $('cur').textContent = fmtTime(audio.currentTime);
@@ -837,6 +886,7 @@ audio.addEventListener('timeupdate',()=>{
 });
 
 audio.addEventListener('loadedmetadata',()=>{
+  if(isAndroidApp) return;
   state.playing=true; updatePlayUI(); setStatus('reproduciendo');
   $('dur').textContent = fmtTime(getTrackDuration());
   if(state.currentTrack) updateMediaSessionMetadata(state.currentTrack);
@@ -844,17 +894,20 @@ audio.addEventListener('loadedmetadata',()=>{
 });
 
 audio.addEventListener('durationchange',()=>{
+  if(isAndroidApp) return;
   $('dur').textContent = fmtTime(getTrackDuration());
   updatePositionState();
 });
 
 audio.addEventListener('playing',()=>{
+  if(isAndroidApp) return;
   state.playing=true; updatePlayUI(); setStatus('reproduciendo');
   if(state.currentTrack) updateMediaSessionMetadata(state.currentTrack);
   updateMediaSessionState();
 });
 
 audio.addEventListener('ended',()=>{
+  if(isAndroidApp) return;
   if(state.repeat===2){ audio.currentTime=0; audio.play(); return; }
 
   if(state.queue.length > 1){
@@ -868,6 +921,22 @@ audio.addEventListener('ended',()=>{
   }
 });
 
+window.onNativeTrackEnded = function(){
+  if(state.repeat === 2 && state.currentTrack){
+    if(isAndroidApp){
+      window.AndroidPlayer.play(streamUrl(state.currentTrack, true), state.currentTrack.title || '', state.currentTrack.artist || '', state.currentTrack.thumb || '');
+    }
+    return;
+  }
+  if(state.queue.length > 1){ advanceToNext(false); }
+  else { advanceToNext(true); }
+  if(state.idx >= state.queue.length - 2){ ensureRadioQueue(state.currentTrack); }
+};
+
+window.onNativeTrackError = function(){
+  autoSkip('No disponible, saltando...');
+};
+
 async function checkPinStillValid(){
   if(!state.pinRequired) return true;
   try{
@@ -878,6 +947,7 @@ async function checkPinStillValid(){
 }
 
 audio.addEventListener('error', async ()=>{
+  if(isAndroidApp) return;
   if(!audio.error || !state.currentTrack) return;
   if(state.retryLock) return;
 
@@ -910,6 +980,7 @@ audio.addEventListener('error', async ()=>{
 });
 
 function tryResumeOnVisible(){
+  if(isAndroidApp) return;
   if(document.hidden) return;
   if(!state.currentTrack || state.userPaused) return;
 
